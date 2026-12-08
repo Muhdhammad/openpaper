@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <teiHeader>
+    <fileDesc><titleStmt><title>Example research on agents</title></titleStmt></fileDesc>
+    <profileDesc><abstract><p coords="1,20,50,200,30">We compare agent planning methods using a controlled evaluation.</p></abstract></profileDesc>
+  </teiHeader>
+  <text><body>
+    <div><head coords="1,20,100,200,20">Methods</head>
+      <p coords="1,20,125,200,40;2,20,30,200,20">The planner uses evidence <ref type="bibr" target="#b0">[1]</ref> and bounded retries.</p>
+      <div><head>Evaluation</head>
+        <p coords="2,20,80,200,30">Accuracy improved to 91 percent on the evaluation dataset.</p>
+        <formula coords="2,20,130,200,20">score = correct / total</formula>
+        <figure type="table" coords="2,20,160,200,80"><head>Table 1</head><figDesc>Evaluation accuracy</figDesc>
+          <table><row role="label"><cell>Method</cell><cell>Accuracy</cell></row><row><cell>Planner</cell><cell>91%</cell></row></table>
+        </figure>
+        <figure coords="2,20,250,200,90"><head>Figure 1</head><figDesc>Planning workflow with evidence feedback.</figDesc></figure>
+      </div>
+    </div>
+  </body><back><div><head>References</head><listBibl><biblStruct xml:id="b0"><note type="raw_reference">A. Researcher. Evidence for agents. 2025.</note></biblStruct></listBibl></div></back></text>
+</TEI>

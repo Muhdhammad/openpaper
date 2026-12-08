@@ -1,7 +1,7 @@
-qdrant_client==1.14.2
+qdrant_client>=1.17,<2
+requests>=2.32,<3
+lxml>=5,<7
 langchain-huggingface
-langchain-experimental
-qdrant-client
 sentence-transformers
 langchain_openai
 langchain_groq
@@ -15,6 +15,12 @@ fastapi
 uvicorn
 fastembed
 pydantic_settings
+python-multipart
 SQLAlchemy>=2.0,<2.1
 alembic>=1.14,<2
 psycopg[binary]>=3.2,<4
+celery[redis]>=5.5,<6
+PyJWT[crypto]>=2.10,<3
+langgraph==1.0.10
+langgraph-checkpoint-postgres==3.2.1
+google-genai==3.7.0

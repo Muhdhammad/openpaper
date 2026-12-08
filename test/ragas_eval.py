@@ -10,10 +10,10 @@ from ragas.metrics import ContextPrecision, ContextRecall
 from ragas.llms import LangchainLLMWrapper
 from ragas.run_config import RunConfig
 
-from src.embedding import Embedding, SparseEmbedding
-from src.vectordb import QdrantVDB
-from src.retriever import Retriever
-from src.config import CONFIG
+from src.indexing.embedding import Embedding, SparseEmbedding
+from src.retrieval.vectordb import QdrantVDB
+from src.retrieval.retriever import Retriever
+from src.core.config import CONFIG
 
 logger = logging.getLogger(__name__)
 

@@ -1,0 +1,101 @@
+"""Prove evidence repair reuses the core and preserves each pass's result order."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+import unittest
+
+from langchain_core.messages import AIMessageChunk
+
+from src.retrieval.rag_engine import RAG
+
+
+class EvidenceUnionTests(unittest.TestCase):
+    """Use actual RAG formatting/generation with deterministic retrieved points."""
+
+    def test_first_pass_formats_context_and_sources_for_each_point(self):
+        rag = RAG.__new__(RAG)
+        rag.top_k, rag.use_hybrid_search, rag.reranking = 10, True, True
+        rag.prompt_template_str = "{chat_history}\n{context}\nQuestion: {query}"
+        rag.llm, rag.retriever = Mock(), Mock()
+        rag.llm.invoke.return_value = SimpleNamespace(content="answer")
+        rag.retriever.search.return_value = [
+            SimpleNamespace(payload={
+                "document_id": "first", "file_name": "a.pdf", "chunk_index": 0,
+                "text": "Equation (1)", "page_start": 2, "page_end": 3,
+                "section": "Methods", "element_type": "formula",
+            }),
+            SimpleNamespace(payload={"document_id": "second", "file_name": "b.pdf", "chunk_index": 1}),
+        ], 0.01
+
+        result = rag.generate_response("Question", document_ids=["first", "second"], include_evidence=True)
+
+        rag.llm.invoke.assert_called_once_with(
+            "No previous conversation\n[Source: a.pdf | Chunk: 0]\n[Context: Equation (1)]"
+            "\n\n --- \n\n[Source: b.pdf | Chunk: 1]\n[Context: None]\nQuestion: Question"
+        )
+        self.assertEqual(result["sources"], [
+            {"paper": "a.pdf", "document_id": "first", "chunk_index": 0, "page_start": 2,
+             "page_end": 3, "section": "Methods", "element_type": "formula"},
+            {"paper": "b.pdf", "document_id": "second", "chunk_index": 1, "page_start": None,
+             "page_end": None, "section": None, "element_type": "text"},
+        ])
+        self.assertEqual(result["evidence"], [
+            {"source": result["sources"][0], "text": "Equation (1)"},
+            {"source": result["sources"][1], "text": ""},
+        ])
+
+    def test_stream_emits_only_visible_answer_text_and_preserves_sources(self):
+        rag = RAG.__new__(RAG)
+        rag.prompt_template_str = "{chat_history}\n{context}\nQuestion: {query}"
+        rag.generate_context = Mock(return_value=("Evidence", [
+            SimpleNamespace(payload={"document_id": "first", "chunk_index": 0}),
+        ]))
+        rag.llm = Mock()
+        rag.llm.invoke.return_value = SimpleNamespace(content="Standalone question")
+        rag.llm.stream.return_value = iter([
+            AIMessageChunk(content=[{"type": "reasoning", "reasoning": "private reasoning"}]),
+            AIMessageChunk(content=[{"type": "text", "text": "Grounded "}]),
+            AIMessageChunk(content="answer"),
+        ])
+        deltas = []
+
+        result = rag.generate_response("Follow-up", document_ids=["first"],
+            chat_history=[{"role": "user", "content": "Earlier question"}], on_delta=deltas.append)
+
+        self.assertEqual(deltas, ["Grounded ", "answer"])
+        self.assertEqual(result["answer"], "Grounded answer")
+        self.assertEqual(result["sources"][0]["document_id"], "first")
+        self.assertEqual(rag.generate_context.call_args.kwargs["query"], "Standalone question")
+
+    def test_second_pass_unions_evidence_without_another_reranker_or_query_rewrite(self):
+        rag = RAG.__new__(RAG)
+        rag.top_k, rag.use_hybrid_search, rag.reranking = 10, True, True
+        rag.prompt_template_str = RAG.prompt_template(rag)
+        rag.llm, rag.retriever = Mock(), Mock()
+        rag.llm.invoke.return_value = SimpleNamespace(content="Grounded comparison")
+        points = [SimpleNamespace(payload={"document_id": "second", "file_name": "b.pdf", "chunk_index": 0, "text": "New second-paper evidence"}),
+                  SimpleNamespace(payload={"document_id": "first", "file_name": "a.pdf", "chunk_index": 0, "text": "Repeated first-paper evidence"})]
+        rag.retriever.search.return_value = points, 0.01
+        old = {"source": {"document_id": "first", "paper": "a.pdf", "chunk_index": 0}, "text": "Original first-paper evidence"}
+        answer = rag.refine_response("Compare A and B", "B experimental results", [old], ["second"], chat_history=[{"role": "user", "content": "Compare methods"}])
+        self.assertEqual([s["document_id"] for s in answer["sources"]], ["first", "second"])
+        self.assertEqual(rag.llm.invoke.call_count, 1)
+        kwargs = rag.retriever.search.call_args.kwargs
+        self.assertTrue(kwargs["use_hybrid_search"] and kwargs["reranking"])
+        self.assertEqual(kwargs["document_ids"], ["second"])
+        self.assertIn("Original first-paper evidence", rag.llm.invoke.call_args.args[0])
+        self.assertIn("New second-paper evidence", rag.llm.invoke.call_args.args[0])
+
+    def test_no_new_chunks_skips_redundant_answer_generation(self):
+        rag = RAG.__new__(RAG)
+        rag.top_k, rag.use_hybrid_search, rag.reranking = 10, True, True
+        rag.llm, rag.retriever = Mock(), Mock()
+        rag.retriever.search.return_value = [SimpleNamespace(payload={"document_id": "first", "file_name": "a.pdf", "chunk_index": 0, "text": "Same evidence"})], 0.01
+        old = {"source": {"document_id": "first", "paper": "a.pdf", "chunk_index": 0}, "text": "Same evidence"}
+        answer = rag.refine_response("Question", "Revised search", [old], ["first"], previous_answer="Already grounded answer")
+        self.assertEqual(answer["answer"], "Already grounded answer")
+        rag.llm.invoke.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

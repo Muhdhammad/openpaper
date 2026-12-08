@@ -2,7 +2,7 @@ from openai import OpenAI
 from pathlib import Path
 import json
 import logging
-from src.config import CONFIG
+from src.core.config import CONFIG
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
