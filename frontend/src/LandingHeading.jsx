@@ -1,4 +1,5 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { gsap } from "gsap";
 
 const initialHeading = "What do you want to know";
 const workHeading = "What should we work on?";
@@ -16,6 +17,7 @@ function localGreeting() {
 
 export default function LandingHeading() {
   const filterId = useId();
+  const headingRef = useRef(null);
   const [current, setCurrent] = useState(initialHeading);
   const [incoming, setIncoming] = useState(null);
 
@@ -38,14 +40,34 @@ export default function LandingHeading() {
     };
   }, []);
 
-  function finishMorph(event) {
-    if (event.target !== event.currentTarget || event.animationName !== "heading-morph") return;
-    setCurrent(incoming);
-    setIncoming(null);
-  }
+  useLayoutEffect(() => {
+    if (!incoming) return;
+    const animation = gsap.context(() => {
+      gsap.timeline({
+        onComplete: () => {
+          setCurrent(incoming);
+          setIncoming(null);
+        },
+      })
+        .set(".landing-heading-next", { yPercent: 10 })
+        .set(".landing-heading-next .landing-heading-text", { opacity: 0 })
+        .to(".landing-heading-current .landing-heading-text", { opacity: 0, duration: 0.28, ease: "sine.in" }, 0)
+        .to(".landing-heading-current .landing-heading-goo", { opacity: 0.95, duration: 0.19, ease: "sine.out" }, 0.05)
+        .to(".landing-heading-current", { yPercent: -9, opacity: 0, duration: 0.46, ease: "power2.inOut" }, 0.12)
+        .to(".landing-heading-next", { yPercent: 0, opacity: 1, duration: 0.49, ease: "power3.out" }, 0.18)
+        .to(".landing-heading-next .landing-heading-goo", {
+          keyframes: [
+            { opacity: 1, duration: 0.18, ease: "sine.out" },
+            { opacity: 0, duration: 0.31, ease: "sine.inOut" },
+          ],
+        }, 0.18)
+        .to(".landing-heading-next .landing-heading-text", { opacity: 1, duration: 0.38, ease: "sine.inOut" }, 0.29);
+    }, headingRef);
+    return () => animation.revert();
+  }, [incoming]);
 
   return (
-    <h1 className="landing-heading" aria-label={current} data-morphing={Boolean(incoming)}
+    <h1 className="landing-heading" ref={headingRef} aria-label={current} data-morphing={Boolean(incoming)}
       style={{ "--heading-goo": `url("#${filterId}")` }}>
       <span className="landing-heading-measure" aria-hidden="true">
         {headings.map((heading) => <span key={heading}>{heading}</span>)}
@@ -55,7 +77,7 @@ export default function LandingHeading() {
           <span className="landing-heading-text">{current}</span>
           {incoming && <span className="landing-heading-goo">{current}</span>}
         </span>
-        {incoming && <span className="landing-heading-next" onAnimationEnd={finishMorph}>
+        {incoming && <span className="landing-heading-next">
           <span className="landing-heading-text">{incoming}</span>
           <span className="landing-heading-goo">{incoming}</span>
         </span>}
