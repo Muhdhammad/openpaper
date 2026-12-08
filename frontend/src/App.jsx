@@ -5,6 +5,7 @@ import Chat from "./Chat";
 import KnowledgeBase from "./KnowledgeBase";
 import Icon, { OpenPaperMark } from "./Icons";
 import PublicationPanel from "./PublicationPanel";
+import { pendingPaperStatuses } from "./paperStatus";
 import ChatThreadActions, { ChatChangeDialog, ChatShareDialog } from "./ChatThreadActions";
 import "./Workspace.css";
 
@@ -39,12 +40,12 @@ export default function App() {
   const [researchRuns, setResearchRuns] = useState([]);
   const researchRun = researchRuns.find((run) => run.id === activeResearchId);
   const [features, setFeatures] = useState({});
-  const [publicationRun, setPublicationRun] = useState(null);
-  const [publicationIds, setPublicationIds] = useState(null);
+  const [publicationRunId, setPublicationRunId] = useState(null);
+  const publicationRun = researchRuns.find((run) => run.id === publicationRunId);
   const [usePublications, setUsePublications] = useState(true);
-  const [discoveryRuns, setDiscoveryRuns] = useState([]);
-  const [approving, setApproving] = useState(false);
+  const [reviewId, setReviewId] = useState(null);
   const selectionVersion = useRef(0);
+  const paperVersion = useRef(0);
   const [page, setPage] = useState("chat");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -111,7 +112,7 @@ export default function App() {
         }
         if (version !== selectionVersion.current || controller.signal.aborted) return;
         setResearchRuns((current) => updateRun(current, updated));
-        if (updated.workflow === "discover") setPublicationRun((current) => current?.id === updated.id ? updated : current);
+        if (updated.workflow === "discover" && updated.status === "awaiting_selection") setReviewId(updated.id);
       } catch (failure) {
         if (failure.name !== "AbortError" && version === selectionVersion.current) setError(failure.message);
       } finally {
@@ -121,10 +122,11 @@ export default function App() {
     return () => { clearInterval(timer); controller.abort(); };
   }, [api, refreshThreads, runId, runStatus, sending]);
 
-  const publicationRunId = publicationRun?.id;
-  const publicationStatus = publicationRun?.status;
+  const importingRuns = researchRuns.filter((run) => run.workflow === "discover" &&
+    (run.status === "importing" || run.papers.some((paper) => pendingPaperStatuses.has(paper.status))))
+    .map((run) => run.id).sort().join(",");
   useEffect(() => {
-    if (!publicationRunId) return;
+    if (!importingRuns) return;
     const controller = new AbortController();
     const version = selectionVersion.current;
     let polling = false;
@@ -132,32 +134,25 @@ export default function App() {
       if (polling) return;
       polling = true;
       try {
-        const updated = await api(`/research-runs/${publicationRunId}`, { signal: controller.signal });
-        if (version === selectionVersion.current && !controller.signal.aborted) {
-          setPublicationRun(updated);
-          if (updated.status !== "running" && updated.status !== "queued") {
-            setResearchRuns((current) => current.some((run) => run.id === updated.id) ? updateRun(current, updated) : current);
-          }
+        const revision = paperVersion.current;
+        const updates = await Promise.all(importingRuns.split(",").map((id) =>
+          api(`/research-runs/${id}`, { signal: controller.signal })));
+        if (version === selectionVersion.current && revision === paperVersion.current && !controller.signal.aborted) {
+          const byId = new Map(updates.map((run) => [run.id, run]));
+          setResearchRuns((current) => current.map((run) => byId.get(run.id) ?? run));
         }
       } catch (failure) {
         if (failure.name !== "AbortError" && version === selectionVersion.current) setError(failure.message);
       } finally { polling = false; }
-    }, publicationStatus === "importing" ? 1500 : 10000);
+    }, 1500);
     return () => { clearInterval(timer); controller.abort(); };
-  }, [api, publicationRunId, publicationStatus]);
+  }, [api, importingRuns]);
 
   /** Keep activity attached to its turn when the user sends another question. */
   function rememberRun(run) {
     setActiveResearchId(run.id);
     setResearchRuns((current) => updateRun(current, run));
-    if (run.workflow === "discover") {
-      if (publicationRun?.id !== run.id) {
-        setPublicationIds(null);
-        setUsePublications(true);
-      }
-      setPublicationRun(run);
-      setDiscoveryRuns((current) => [run, ...current.filter((item) => item.id !== run.id)]);
-    }
+    if (run.workflow === "discover" && run.status === "awaiting_selection" && !run.selection_ids?.length) setReviewId(run.id);
   }
 
   function navigate(destination) {
@@ -190,11 +185,9 @@ export default function App() {
     setLoadingChat(false);
     setError("");
     setActiveResearchId(null);
-    setPublicationRun(null);
-    setPublicationIds(null);
+    setPublicationRunId(null);
     setUsePublications(true);
-    setApproving(false);
-    setDiscoveryRuns([]);
+    setReviewId(null);
     setResearchRuns([]);
     setChatMode("Quick answer");
     navigate("chat");
@@ -211,12 +204,10 @@ export default function App() {
     setSendingMode(null);
     setError("");
     setActiveResearchId(null);
-    setPublicationRun(null);
-    setPublicationIds(null);
+    setPublicationRunId(null);
     setUsePublications(true);
-    setApproving(false);
+    setReviewId(null);
     setResearchRuns([]);
-    setDiscoveryRuns([]);
     setChatMode("Quick answer");
     navigate("chat");
     try {
@@ -225,13 +216,16 @@ export default function App() {
         setMessages(data.messages);
         setActiveResearchId(research.runs[0]?.id ?? null);
         setResearchRuns(research.runs);
-        setDiscoveryRuns(research.runs.filter((run) => run.workflow === "discover"));
-        const sourceId = research.runs[0]?.publication_run_id || research.runs.find((run) => run.workflow === "discover")?.id;
+        const sourceId = research.runs[0]?.publication_run_id ||
+          research.runs.find((run) => run.workflow === "discover" && run.papers.some((paper) => paper.selected))?.id;
         if (sourceId) {
-          const source = await api(`/research-runs/${sourceId}`);
+          const source = research.runs.find((run) => run.id === sourceId) ?? await api(`/research-runs/${sourceId}`);
           if (version === selectionVersion.current) {
-            setPublicationRun(source);
-            if (source.papers.some((paper) => paper.selected) && researchEnabled) setChatMode("Research");
+            setResearchRuns((current) => current.some((run) => run.id === source.id) ? current : [...current, source]);
+            if (source.papers.some((paper) => paper.selected)) {
+              setPublicationRunId(source.id);
+              if (researchEnabled) setChatMode("Research");
+            }
           }
         }
       }
@@ -270,10 +264,6 @@ export default function App() {
   /** Persist turns on the server; local state is only an optimistic display. */
   async function sendQuestion(question, documentIds, mode, findPapers = false) {
     if (sending || loadingChat) return;
-    if (!findPapers && usePublications && publicationRun?.status === "awaiting_selection" && !publicationRun.papers.some((paper) => paper.selected)) {
-      setError("Approve the selected papers first, or uncheck the selection scope to question your existing library.");
-      return;
-    }
     const version = selectionVersion.current;
     const requestId = crypto.randomUUID();
     setMessages((current) => [...current, { role: "user", text: question, request_id: requestId, created_at: new Date().toISOString() }]);
@@ -291,7 +281,6 @@ export default function App() {
       const body = { query: question, chat_id: targetId, request_id: requestId, document_ids: findPapers ? null : documentIds, workflow: findPapers ? "discover" : "auto" };
       if (!findPapers && usePublications && publicationRun?.papers.some((paper) => paper.selected)) {
         body.publication_run_id = publicationRun.id;
-        body.publication_ids = publicationIds;
         body.document_ids = null;
         body.workflow = "library";
       }
@@ -361,49 +350,54 @@ export default function App() {
     }
   }
 
-  /** One explicit approval authorizes just the checked saved candidate IDs. */
-  async function approvePapers(ids) {
-    if (!publicationRun || approving) return;
+  async function approvePapers(run, ids) {
     const version = selectionVersion.current;
-    setApproving(true);
     setError("");
-    try {
-      const updated = await api(`/research-runs/${publicationRun.id}/approve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selected_ids: ids }) });
-      if (version === selectionVersion.current) {
-        rememberRun(updated);
-        setPublicationIds(ids);
+    const updated = await api(`/research-runs/${run.id}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ selected_ids: ids, include_metadata: true }),
+    });
+    if (version === selectionVersion.current) {
+      paperVersion.current += 1;
+      rememberRun(updated);
+      setReviewId(null);
+      setPublicationRunId(run.id);
+      setUsePublications(true);
+      if (updated.papers.some((paper) => paper.selected)) {
         setChatMode("Research");
       }
-    } catch (failure) {
-      if (version === selectionVersion.current) setError(failure.message);
-    } finally {
-      if (version === selectionVersion.current) setApproving(false);
     }
   }
 
-  /** Reload a prior discovery without changing its saved selection or approvals. */
-  async function openDiscovery(id) {
+  async function setPaperBookmark(run, paper) {
     const version = selectionVersion.current;
-    try {
-      const source = await api(`/research-runs/${id}`);
-      if (version === selectionVersion.current) {
-        setPublicationRun(source);
-        setPublicationIds(null);
-      }
-    } catch (failure) {
-      if (version === selectionVersion.current) setError(failure.message);
+    if (paper.bookmark_id) {
+      await api(`/paper-library/bookmarks/${paper.bookmark_id}`, { method: "DELETE" });
+      if (version === selectionVersion.current) clearBookmark(paper.bookmark_id);
+    } else {
+      await api(`/research-runs/${run.id}/papers/${paper.id}/bookmark`, { method: "PUT" });
+    }
+    const source = await api(`/research-runs/${run.id}`);
+    if (version === selectionVersion.current) {
+      paperVersion.current += 1;
+      setResearchRuns((current) => updateRun(current, source));
     }
   }
 
-  /** Retry an already-approved failed version; no new source is authorized. */
-  async function retryPaper(id) {
+  function clearBookmark(id) {
+    paperVersion.current += 1;
+    setResearchRuns((current) => current.map((run) => ({
+      ...run, papers: run.papers.map((paper) => paper.bookmark_id === id ? { ...paper, bookmark_id: null } : paper),
+    })));
+  }
+
+  async function retryPaper(run, id) {
     const version = selectionVersion.current;
-    try {
-      await api(`/publication-imports/${id}/retry`, { method: "POST" });
-      const source = await api(`/research-runs/${publicationRun.id}`);
-      if (version === selectionVersion.current) setPublicationRun(source);
-    } catch (failure) {
-      if (version === selectionVersion.current) setError(failure.message);
+    await api(`/publication-imports/${id}/retry`, { method: "POST" });
+    const source = await api(`/research-runs/${run.id}`);
+    if (version === selectionVersion.current) {
+      paperVersion.current += 1;
+      setResearchRuns((current) => updateRun(current, source));
     }
   }
 
@@ -523,13 +517,19 @@ export default function App() {
           researchRuns={researchRuns} researchStarting={sendingMode === "Research" && !researchRun}
           researchExecuting={sending} quickAnswerLoading={sendingMode === "Quick answer"}
           onResumeResearch={resumeResearch} onCancelResearch={cancelResearch}
-          publicationScoped={Boolean(usePublications && (publicationRun?.status === "awaiting_selection" || publicationRun?.papers.some((paper) => paper.selected)))}
-          publicationPanel={publicationRun && (publicationRun.papers.length > 0 || (publicationRun.status === "complete" && discoveryRuns.length > 1)) && <PublicationPanel key={publicationRun.id} run={publicationRun} history={discoveryRuns} selectedIds={publicationIds}
-            usingSelection={usePublications} onUseSelection={setUsePublications} onSelection={setPublicationIds}
-            onApprove={approvePapers} onRetry={retryPaper} onOpen={openDiscovery} importsEnabled={features.imports_enabled} importLimit={features.import_limit} researchEnabled={researchEnabled} busy={approving} />}
+          publicationScoped={Boolean(usePublications && publicationRun?.papers.some((paper) => paper.selected))}
+          renderPublication={(run) => run.workflow === "discover" && run.papers.length > 0 &&
+            !["queued", "running"].includes(run.status) && <PublicationPanel key={run.id} run={run}
+              openInitially={reviewId === run.id} onClose={() => setReviewId((current) => current === run.id ? null : current)}
+              usingSelection={usePublications && publicationRunId === run.id} onUseSelection={(checked) => {
+                setPublicationRunId(run.id); setUsePublications(checked);
+              }} onApprove={(ids) => approvePapers(run, ids)} onBookmark={(paper) => setPaperBookmark(run, paper)}
+              onRetry={(id) => retryPaper(run, id)} importsEnabled={features.imports_enabled}
+              importLimit={features.import_limit} researchEnabled={researchEnabled} />}
           onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
         />}
-        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)} />}
+        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)}
+          onUnbookmark={clearBookmark} importsEnabled={features.imports_enabled} />}
       </main>
       <ChatHistory dialogRef={historyRef} threads={recentThreads} status={historyStatus} chatId={chatId} onOpen={openChat} onAction={handleThreadAction} />
       <ChatShareDialog dialogRef={shareRef} />

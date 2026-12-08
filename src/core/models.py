@@ -165,6 +165,7 @@ class PublicationImport(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
     owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
     arxiv_id: Mapped[str] = mapped_column(String(100))
+    paper_metadata: Mapped[dict | None] = mapped_column(JSON)
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     status: Mapped[str] = mapped_column(String(24), default="queued", index=True)
     job_id: Mapped[str | None] = mapped_column(ForeignKey("ingestion_jobs.id"))
@@ -200,3 +201,16 @@ class PublicationCandidate(Base):
     updated: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     relevant: Mapped[bool] = mapped_column(Boolean, default=False)
     import_id: Mapped[str | None] = mapped_column(ForeignKey("publication_imports.id"))
+
+
+class PaperBookmark(Base):
+    """Keep a private paper bookmark independent of discovery chat history."""
+
+    __tablename__ = "paper_bookmarks"
+    __table_args__ = (UniqueConstraint("owner_id", "source_key", name="uq_bookmark_owner_source"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    source_key: Mapped[str] = mapped_column(String(112))
+    paper_metadata: Mapped[dict] = mapped_column(JSON)
+    import_id: Mapped[str | None] = mapped_column(ForeignKey("publication_imports.id"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

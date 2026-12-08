@@ -1,4 +1,4 @@
-"""Research-only paper discovery via Semantic Scholar, Tavily and citation links."""
+"""Research-only paper discovery and citation metadata."""
 
 from dataclasses import dataclass, field
 from itertools import zip_longest
@@ -14,6 +14,8 @@ from src.core.config import CONFIG
 from src.discovery.arxiv import ArxivClient, ArxivError
 
 GRAPH = "https://api.semanticscholar.org/graph/v1/paper"
+OPENALEX_WORKS = "https://api.openalex.org/works"
+ARXIV_DOI = "https://doi.org/10.48550/arxiv."
 FIELDS = "paperId,title,abstract,authors,year,externalIds,citationCount"
 SCHOLAR_ID = re.compile(r"[a-f0-9]{40}", re.I)
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z][\w.-]*/\d{7})(?:v[1-9]\d*)?", re.I)
@@ -42,7 +44,7 @@ class DiscoveryResult:
 
 def _arxiv_base(identifier):
     if isinstance(identifier, str) and ARXIV_ID.fullmatch(identifier):
-        return re.sub(r"v\d+$", "", identifier)
+        return re.sub(r"v\d+$", "", identifier, flags=re.I)
     return None
 
 
@@ -164,7 +166,10 @@ class PaperDiscovery:
                         "abstract": (paper.get("abstract") or "")[:8000],
                         "authors": [a["name"][:200] for a in (paper.get("authors") or [])[:100] if a.get("name")],
                         "arxiv_base": _arxiv_base((paper.get("externalIds") or {}).get("ArXiv")),
-                        "year": year, "citations": paper.get("citationCount"), "origins": []}
+                        "year": year, "origins": []}
+                count = paper.get("citationCount")
+                if by_scholar[sid].get("citations") is None and type(count) is int and count >= 0:
+                    by_scholar[sid].update(citations=count, citation_source="Semantic Scholar")
                 if label not in by_scholar[sid]["origins"]:
                     by_scholar[sid]["origins"].append(label)
 
@@ -188,6 +193,42 @@ class PaperDiscovery:
                 if (not low or year >= low) and (not high or year <= high):
                     result.papers.append({**item, "year": year, "origins": ["Tavily"]})
 
+    def _fill_arxiv_citations(self, result):
+        """Resolve missing counts with one exact, version-independent DOI lookup."""
+        pending = {}
+        for paper in result.papers:
+            base = _arxiv_base(paper.get("arxiv_id"))
+            if base and paper.get("citations") is None:
+                pending.setdefault(base.lower(), []).append(paper)
+        if not pending:
+            return
+        dois = "|".join(ARXIV_DOI + base for base in pending)
+        matches = result.collect("OpenAlex citation lookup", lambda: self._json("GET", OPENALEX_WORKS, params={
+            "filter": "doi:" + dois, "select": "doi,cited_by_count,locations", "per_page": len(pending),
+        })["results"])
+        for work in matches:
+            if not isinstance(work, dict):
+                continue
+            count = work.get("cited_by_count")
+            if type(count) is not int or count < 0:
+                continue
+            doi = work["doi"].lower() if isinstance(work.get("doi"), str) else ""
+            bases = {doi.removeprefix(ARXIV_DOI)} if doi.startswith(ARXIV_DOI) else set()
+            # OpenAlex can group an arXiv copy under its journal article DOI.
+            for location in work.get("locations") or []:
+                url = location.get("landing_page_url") if isinstance(location, dict) else None
+                if not isinstance(url, str):
+                    continue
+                try:
+                    _, base = _web_ids(url)
+                except ValueError:
+                    continue
+                if base:
+                    bases.add(base.lower())
+            for base in bases:
+                for paper in pending.pop(base, []):
+                    paper.update(citations=count, citation_source="OpenAlex")
+
     def search(self, keywords, filters, *, directions=("citations", "references"), seed_title=None):
         result = DiscoveryResult()
         limit = CONFIG.ARXIV_SEARCH_LIMIT
@@ -202,4 +243,5 @@ class PaperDiscovery:
         self._attach_versions(self._merge(groups, low, high, limit), web_arxiv, low, high, result)
         if not result.papers:
             result.papers = result.collect("arXiv search", lambda: self.arxiv.search(keywords, filters))
+        self._fill_arxiv_citations(result)
         return result

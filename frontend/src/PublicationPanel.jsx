@@ -1,44 +1,116 @@
-/** Review source metadata, explicitly approve imports, and select the Q&A scope. */
-export default function PublicationPanel({ run, history, selectedIds, usingSelection, onUseSelection, onSelection, onApprove, onRetry, onOpen, importsEnabled, importLimit = 20, researchEnabled, busy }) {
-  const selected = new Set(selectedIds ?? run.papers.filter((paper) => paper.selected).map((paper) => paper.id));
-  const awaiting = run.status === "awaiting_selection";
-  const importable = run.papers.filter((paper) => paper.importable !== false);
+import { useEffect, useId, useRef, useState } from "react";
+import Icon from "./Icons";
+import PaperCard from "./PaperCard";
+
+export default function PublicationPanel({
+  run, openInitially, onClose, onApprove, onBookmark, onRetry,
+  usingSelection, onUseSelection, importsEnabled, importLimit = 20, researchEnabled,
+}) {
+  const dialogRef = useRef(null);
+  const triggerRef = useRef(null);
+  const titleId = useId();
+  const [draft, setDraft] = useState([]);
+  const [confirming, setConfirming] = useState(false);
+  const [pending, setPending] = useState(null);
+  const [error, setError] = useState("");
+  const shownIds = new Set(run.selection_ids ?? run.papers.filter((paper) => paper.selected).map((paper) => paper.id));
+  const awaiting = ["awaiting_selection", "complete"].includes(run.status) && !shownIds.size;
+  const shown = run.papers.filter((paper) => shownIds.has(paper.id));
+  const hasApproved = shown.some((paper) => paper.selected);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (openInitially && !dialog.open) dialog.showModal();
+  }, [openInitially]);
 
   function toggle(id) {
-    const updated = new Set(selected);
-    if (updated.has(id)) updated.delete(id); else updated.add(id);
-    onSelection([...updated]);
+    setDraft((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
+  }
+
+  async function confirm(event) {
+    event.preventDefault();
+    setConfirming(true);
+    setError("");
+    try {
+      await onApprove(draft);
+      dialogRef.current?.close();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setConfirming(false);
+    }
+  }
+
+  async function paperAction(id, action) {
+    setPending(id);
+    setError("");
+    try {
+      await action();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setPending(null);
+    }
+  }
+
+  function card(paper, selection) {
+    return <PaperCard key={paper.id} paper={paper} selection={selection} importsEnabled={importsEnabled}
+      busy={Boolean(pending) || confirming} onBookmark={() => paperAction(paper.id, () => onBookmark(paper))}
+      onRetry={() => paperAction(paper.id, () => onRetry(paper.import_id))} />;
   }
 
   return (
-    <details open style={{ margin: "12px 24px", padding: "12px 16px", border: "1px solid var(--border)", borderRadius: 12, maxHeight: "44vh", overflowY: "auto", flexShrink: 0 }}>
-      <summary><strong>Discovered papers · {run.status.replaceAll("_", " ")}</strong></summary>
-      {history.length > 1 && <label>Discovery <select value={run.id} onChange={(event) => onOpen(event.target.value)}>{history.map((item) => <option value={item.id} key={item.id}>{item.question.slice(0, 90)}</option>)}</select></label>}
-      <p>{run.message}</p>
-      {run.filters && <p>{run.filters.date_basis === "first_submission" ? "First arXiv submission" : "Publication year (submission year for arXiv-only results)"}: {run.filters.start_year || "any year"}–{run.filters.end_year || "present"}</p>}
-      {run.discovery_gaps?.length > 0 && <p>Search limits: {run.discovery_gaps.join("; ")}</p>}
-      <label><input type="checkbox" checked={usingSelection} onChange={(event) => onUseSelection(event.target.checked)} /> Use this approved selection for questions</label>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12, marginTop: 12 }}>
-        {run.papers.map((paper) => (
-          <article key={paper.id} style={{ padding: 12, border: "1px solid var(--border)", borderRadius: 8 }}>
-            <label style={{ display: "flex", gap: 8, alignItems: "start" }}><input type="checkbox" checked={selected.has(paper.id)} disabled={paper.importable === false || (!awaiting && !paper.selected) || busy} onChange={() => toggle(paper.id)} /><strong>{paper.title}</strong></label>
-            <p>{[paper.authors.slice(0, 3).join(", ") + (paper.authors.length > 3 ? " et al." : ""), paper.year || paper.first_submitted?.slice(0, 10), paper.arxiv_id].filter(Boolean).join(" · ")}</p>
-            <p>{paper.origins?.join(" · ")}{paper.citation_count != null && ` · ${paper.citation_count} citations`}</p>
-            <p>{paper.abstract.slice(0, 320)}{paper.abstract.length > 320 ? "…" : ""}</p>
-            <a href={paper.abstract_url} target="_blank" rel="noopener noreferrer">{paper.arxiv_id ? "View on arXiv" : "View on Semantic Scholar"}</a>
-            {paper.importable === false && <p>No verified arXiv PDF. You can upload a copy in Paper Library.</p>}
-            {paper.status === "ready" && Object.keys(paper.indexed_stats || {}).length > 0 && <section><h4>Indexed paper</h4><p>{Object.entries(paper.indexed_stats).filter(([key]) => key !== "summary").map(([key, value]) => `${value} ${key}`).join(" · ")}</p>{paper.indexed_stats.summary && <p>{paper.indexed_stats.summary}</p>}</section>}
-            <p style={{ color: paper.status === "ready" ? "#22c55e" : ["failed", "deleted"].includes(paper.status) ? "#ef4444" : "#eab308" }}>{paper.status === "ready" ? "● Ready" : paper.status.replaceAll("_", " ")}{paper.progress > 0 ? ` · ${paper.progress}%` : ""}</p>
-            {paper.selected && <p>{paper.message}</p>}
-            {paper.status === "failed" && paper.import_id && importsEnabled && <button onClick={() => onRetry(paper.import_id)}>Retry approved import</button>}
-          </article>
-        ))}
+    <section className="discovery-results" aria-label="Discovered papers">
+      <div className="discovery-bar">
+        <button type="button" className="discovery-trigger" ref={triggerRef} aria-haspopup="dialog"
+          onClick={() => { setError(""); dialogRef.current.showModal(); }}>
+          <span className="discovery-trigger-icon"><Icon name="layers" size={19} /></span>
+          <span><strong>Discovered papers</strong><small>{run.papers.length} found{shown.length > 0 ? ` · ${shown.length} selected` : ""}</small></span>
+          <span className="discovery-trigger-action">{shown.length ? "View all" : "Review papers"}<Icon name="external" size={15} /></span>
+        </button>
+        {hasApproved && <label className="discovery-scope"><input type="checkbox" checked={usingSelection}
+          onChange={(event) => onUseSelection(event.target.checked)} /> Use selection for questions</label>}
       </div>
-      {awaiting && <p>
-        {importable.length <= importLimit && <button disabled={busy} onClick={() => onSelection(selected.size === importable.length ? [] : importable.map((p) => p.id))}>{selected.size === importable.length ? "Clear selection" : "Select all available PDFs"}</button>}
-        <button disabled={selected.size === 0 || selected.size > importLimit || busy || !importsEnabled || !researchEnabled} onClick={() => onApprove([...selected])}>Approve download and ingestion ({selected.size})</button> Choose up to {importLimit} papers.
-      </p>}
-      {!awaiting && run.papers.some((paper) => paper.selected) && <p>Questions use the ready checked papers; pending and failed selections are reported as excluded. If none are ready, Research mode saves the question for explicit continuation.</p>}
-    </details>
+      {error && !awaiting && <p className="discovery-inline-error" role="alert">{error}</p>}
+      {shown.length > 0 && <div className="paper-card-list">{shown.map((paper) => card(paper))}</div>}
+      <dialog className="paper-picker" ref={dialogRef} aria-labelledby={titleId} onClose={() => {
+        onClose();
+        triggerRef.current?.focus({ preventScroll: true });
+      }} onClick={(event) => { if (event.target === event.currentTarget) event.currentTarget.close(); }}>
+        <form className="paper-picker-layout" onSubmit={confirm}>
+          <header className="paper-picker-header">
+            <div><h2 id={titleId}>Discovered papers</h2>
+              <p>{run.papers.length} results{awaiting ? " · Choose the papers to show in chat" : ""}</p></div>
+            <button type="button" className="paper-picker-close" aria-label="Minimize paper picker"
+              onClick={() => dialogRef.current.close()}><Icon name="x" size={20} /></button>
+          </header>
+          <div className="paper-picker-scroll">
+            {(run.filters || run.discovery_gaps?.length > 0) && <details className="paper-search-limits">
+              <summary>Search details</summary>
+              {run.filters && <p>{run.filters.date_basis === "first_submission" ? "First arXiv submission" : "Publication year"} · {run.filters.start_year || "Any year"}–{run.filters.end_year || "present"}</p>}
+              {run.discovery_gaps?.length > 0 && <ul>{run.discovery_gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>}
+            </details>}
+            <div className="paper-card-list">
+              {run.papers.map((paper) => card(paper, {
+                checked: awaiting ? draft.includes(paper.id) : shownIds.has(paper.id),
+                disabled: !awaiting || confirming || (!draft.includes(paper.id) && draft.length >= importLimit),
+                onChange: () => toggle(paper.id),
+              }))}
+            </div>
+          </div>
+          <footer className="paper-picker-footer">
+            {error && <p className="discovery-inline-error" role="alert">{error}</p>}
+            <div>
+              <span>{awaiting ? `${draft.length} selected` : `${shown.length} shown in chat`}
+                {awaiting && importsEnabled && <small>Selected or bookmarked papers with a verified arXiv PDF are queued for ingestion.</small>}
+              </span>
+              {awaiting ? <button type="submit" className="primary-button" disabled={!draft.length || !researchEnabled || confirming || Boolean(pending)}>
+                {confirming ? "Saving…" : "Show in chat"}
+              </button> : <button type="button" className="primary-button" onClick={() => dialogRef.current.close()}>Done</button>}
+            </div>
+          </footer>
+        </form>
+      </dialog>
+    </section>
   );
 }

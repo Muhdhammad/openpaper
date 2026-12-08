@@ -14,7 +14,7 @@ const promptSuggestions = [
   { label: "Discover related papers", prompt: "Find papers related to ", discovery: true },
 ];
 
-export default function Chat({ messages, streamingReply, canShare, loading, onSend, researchEnabled, discoveryEnabled, mode, onModeChange, researchRuns = [], researchStarting, researchExecuting, quickAnswerLoading, onResumeResearch, onCancelResearch, publicationPanel, publicationScoped, onMenu, onHome, onHistory, onShare, onOpenLibrary }) {
+export default function Chat({ messages, streamingReply, canShare, loading, onSend, researchEnabled, discoveryEnabled, mode, onModeChange, researchRuns = [], researchStarting, researchExecuting, quickAnswerLoading, onResumeResearch, onCancelResearch, renderPublication, publicationScoped, onMenu, onHome, onHistory, onShare, onOpenLibrary }) {
   const api = useApi();
   const [input, setInput] = useState("");
   const [selectedPaper, setSelectedPaper] = useState(null);
@@ -134,7 +134,6 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
   return (
     <div className={`chat-page ${messages.length ? "has-messages" : ""}`}>
       <WorkspaceHeader canShare={canShare} onMenu={onMenu} onHome={onHome} onHistory={onHistory} onShare={onShare} />
-      {publicationPanel}
       {messages.length === 0 && !orphanedRuns.length ? (
         <section className="chat-empty-state">
           <div className="empty-content">
@@ -166,6 +165,7 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
                 return <Fragment key={message.request_id ? `${message.role}-${message.request_id}` : message.id ?? index}>
                   <ChatMessage message={message} />
                   {run && <ResearchActivity key={run.id} run={run} {...activityProps} />}
+                  {run && renderPublication(run)}
                 </Fragment>;
               })}
               {orphanedRuns.map((run) => <ResearchActivity key={run.id} run={run} {...activityProps} />)}

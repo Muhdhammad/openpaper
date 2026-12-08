@@ -53,7 +53,8 @@ def run_payload(db, run: ResearchRun):
             "model_calls": run.model_calls, "tool_calls": run.tool_calls,
             "elapsed_ms": run.elapsed_ms, "deadline": run.deadline.isoformat(),
             "result": run.result if run.status == "complete" else None,
-            "papers": candidate_payloads(db, papers), "filters": run.flow_state.get("filters"),
+            "papers": candidate_payloads(db, run.owner_id, papers), "filters": run.flow_state.get("filters"),
+            "selection_ids": run.flow_state.get("approved_ids", []),
             "publication_run_id": run.id if run.workflow == "discover" else run.flow_state.get("publication_run_id"),
             "scope": run.flow_state.get("scope_report", {}), "discovery_gaps": run.flow_state.get("discovery_gaps", []),
             "actions": [{"id": a.call_id, "name": a.name, "status": a.status, "elapsed_ms": a.elapsed_ms} for a in actions]}
@@ -328,11 +329,11 @@ class ResearchService(PublicationWorkflow):
             run.elapsed_ms += elapsed_ms
             state = dict(run.flow_state)
             if kind == "paper_selection":
-                run.status, run.message = "awaiting_selection", "Select papers and approve download/ingestion"
+                run.status, run.message = "awaiting_selection", "Choose which papers to show in chat"
                 if not state.get("turn_saved"):
                     state["turn_saved"] = True
                     run.flow_state = state
-                    finish_turn(db, owner_id, run.chat_id, run.request_id, {"answer": "Review the discovered papers below. Select papers with a verified PDF to approve download and ingestion.", "sources": []})
+                    finish_turn(db, owner_id, run.chat_id, run.request_id, {"answer": "Review the papers I found and choose which ones to show here.", "sources": []})
             else:
                 run.status, run.message = "waiting_papers", "Selected papers are still processing; resume when papers are ready"
                 state["paused_turn"] = True
@@ -343,7 +344,7 @@ class ResearchService(PublicationWorkflow):
             db.commit()
             return run_payload(db, run)
 
-    def approve(self, owner_id, run_id, selected_ids):
+    def approve(self, owner_id, run_id, selected_ids, *, include_metadata=False):
         """Persist an explicit owned selection before resuming its saved interrupt."""
         self.require_enabled()
         with self.lock(f"openpaper:research:{run_id}", wait=False) as acquired:
@@ -353,8 +354,11 @@ class ResearchService(PublicationWorkflow):
                 run = owned_run(db, owner_id, run_id, lock=True)
                 if run.workflow != "discover":
                     raise HTTPException(404, "Discovery run not found")
-                approve_candidates(db, run, selected_ids)
+                already_complete = run.status == "complete"
+                approve_candidates(db, run, selected_ids, include_metadata=include_metadata)
                 db.commit()
+                if already_complete:
+                    return run_payload(db, run)
         return self.advance(owner_id, run_id)
 
     def finish(self, owner_id: str, run_id: str, status: str, message: str, result=None, elapsed_ms=0):

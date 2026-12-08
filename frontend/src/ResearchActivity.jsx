@@ -37,7 +37,7 @@ export default function ResearchActivity({ run, executing, onResume, onCancel, e
   const checkingResults = status === "running" && !run.cancel_requested && latest && latest.status !== "running";
   const announcement = run?.cancel_requested ? run.message : currentAction || run?.message || "Planning the next step.";
   const canResume = run && !finished && !executing && enabled && !run.cancel_requested &&
-    !["awaiting_selection", "importing"].includes(status);
+    status !== "importing" && (status !== "awaiting_selection" || run.selection_ids?.length > 0);
 
   return (
     <section className="research-activity" aria-label="Research activity">

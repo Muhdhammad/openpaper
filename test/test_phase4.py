@@ -130,7 +130,7 @@ class PublicationFlowTests(unittest.TestCase):
         self.assertEqual(self.approve(run, [card["id"]]).status_code, 422)
         self.assertEqual(self.approve(run, [p["id"] for p in run["papers"] if p["importable"]]).status_code, 200)
 
-    def test_top_one_metadata_only_result_finishes_without_an_approval_wait(self):
+    def test_top_one_metadata_only_result_can_be_selected_without_an_import(self):
         from src.discovery.paper_search import DiscoveryResult
         self.source.search.return_value = DiscoveryResult(
             papers=[{"scholar_id": "a" * 40, "title": "Review of agent frameworks", "year": 2024,
@@ -138,10 +138,47 @@ class PublicationFlowTests(unittest.TestCase):
             gaps=["Tavily was rate limited for this search."])
         created = self.client.post("/research-runs", headers=self.headers(), json={"query": "Find the top 1 papers about agent frameworks in the last 5 years"}).json()
         run = self.client.post(f"/research-runs/{created['id']}/resume", headers=self.headers()).json()
-        self.assertEqual(run["status"], "complete")
+        self.assertEqual(run["status"], "awaiting_selection")
         self.assertEqual([p["title"] for p in run["papers"]], ["Review of agent frameworks"])
         self.assertIn("Tavily was rate limited for this search.", run["discovery_gaps"])
+        selected = [run["papers"][0]["id"]]
+        accepted = self.client.post(f"/research-runs/{run['id']}/approve", headers=self.headers(),
+                                    json={"selected_ids": selected, "include_metadata": True})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(accepted.json()["status"], "complete")
+        self.assertEqual(accepted.json()["selection_ids"], selected)
+        self.assertFalse(accepted.json()["papers"][0]["selected"])
         self.import_publisher.assert_not_called()
+
+    def test_bookmark_ingests_without_adding_to_the_chat_selection(self):
+        run = self.discovery()
+        first, second = run["papers"]
+        endpoint = f"/research-runs/{run['id']}/papers/{first['id']}/bookmark"
+        self.assertEqual(self.client.put(endpoint, headers=self.headers("user_bob")).status_code, 404)
+        response = self.client.put(endpoint, headers=self.headers())
+        self.assertEqual(response.status_code, 200, response.text)
+        saved = response.json()
+        self.assertEqual(self.client.put(endpoint, headers=self.headers()).json(), saved)
+        self.assertEqual(self.client.get("/paper-library", headers=self.headers("user_bob")).json(), {"papers": [], "saved": []})
+        self.ready_import(saved["import_id"])
+
+        approval = self.approve(run, [second["id"]]).json()
+        self.assertEqual(approval["selection_ids"], [second["id"]])
+        self.assertFalse(approval["papers"][0]["selected"])
+        self.assertEqual(approval["papers"][0]["status"], "ready")
+        self.assertEqual(approval["papers"][0]["bookmark_id"], saved["id"])
+        self.ready_import(approval["papers"][1]["import_id"])
+        self.assertEqual(self.client.delete(f"/chats/{run['chat_id']}", headers=self.headers()).status_code, 200)
+        library = self.client.get("/paper-library", headers=self.headers()).json()
+        self.assertEqual({paper["title"] for paper in library["papers"]}, {first["title"], second["title"]})
+        self.assertEqual([(paper["id"], paper["status"]) for paper in library["saved"]], [(saved["id"], "ready")])
+        bookmark = f"/paper-library/bookmarks/{saved['id']}"
+        self.client.delete(bookmark, headers=self.headers("user_bob"))
+        self.assertEqual(len(self.client.get("/paper-library", headers=self.headers()).json()["saved"]), 1)
+        self.client.delete(bookmark, headers=self.headers())
+        library = self.client.get("/paper-library", headers=self.headers()).json()
+        self.assertEqual(library["saved"], [])
+        self.assertEqual(len(library["papers"]), 2)
 
     def test_old_discovery_checkpoint_keeps_arxiv_tool_contract(self):
         created = self.client.post("/research-runs", headers=self.headers(), json={"query": "Find papers on AI", "workflow": "discover"}).json()

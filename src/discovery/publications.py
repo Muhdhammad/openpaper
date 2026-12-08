@@ -6,10 +6,10 @@ from fastapi import HTTPException
 from sqlalchemy import func, select
 
 from src.core.config import CONFIG
-from src.core.models import IngestionJob, Paper, PublicationCandidate, PublicationImport, ResearchRun, User, utc_now
+from src.core.models import IngestionJob, Paper, PaperBookmark, PublicationCandidate, PublicationImport, ResearchRun, User, utc_now
 from src.discovery.arxiv import paper_urls
 from src.processing.extraction import extraction_profile, ingestion_profile
-from src.workers.jobs import aware
+from src.workers.jobs import aware, paper_payload
 
 
 def _with_ingestion_progress(statement):
@@ -19,45 +19,68 @@ def _with_ingestion_progress(statement):
     ).outerjoin(Paper, Paper.id == PublicationImport.document_id)
 
 
-def candidate_payload(db, candidate, *, loaded=None):
-    """Expose metadata and truthful per-paper progress without internal paths."""
-    if loaded is None:
-        imported = db.get(PublicationImport, candidate.import_id) if candidate.import_id else None
-        job = db.get(IngestionJob, imported.job_id) if imported and imported.job_id else None
-        paper = db.get(Paper, imported.document_id) if imported and imported.document_id else None
-    else:
-        imported, job, paper = loaded
+def _import_progress(imported, job, paper):
     ready = bool(paper and paper.status == "ready" and job and job.status == "complete")
     status = "ready" if ready else (job.status if job else imported.status if imported else "available")
     if paper and paper.status in {"deleted", "failed"}:
         status = paper.status
+    return {
+        "indexed_stats": {key: job.result[key] for key in ("pages", "chunks", "tables", "figures", "formulas", "summary")
+                          if ready and job.result and key in job.result},
+        "import_id": imported.id if imported else None, "document_id": paper.id if paper else None,
+        "job_id": job.id if job else None, "status": status, "progress": 100 if ready else job.progress if job else 0,
+        "stage": job.stage if job else imported.status if imported else "discovered",
+        "message": job.message if job else imported.message if imported else None,
+        "ready_seconds": max(0, (aware(job.updated_at) - aware(imported.approved_at)).total_seconds()) if ready else None,
+    }
+
+
+def _candidate_metadata(candidate):
     details = candidate.discovery_metadata or {}
     links = paper_urls(candidate.arxiv_id) if candidate.arxiv_id else {
         "abstract_url": f"https://www.semanticscholar.org/paper/{candidate.scholar_id}", "pdf_url": None}
-    return {"id": candidate.id, "arxiv_id": candidate.arxiv_id, "title": candidate.title,
+    return {"arxiv_id": candidate.arxiv_id, "title": candidate.title,
         "abstract": candidate.abstract, "authors": candidate.authors,
         "first_submitted": candidate.published.isoformat() if candidate.published else None,
         "updated": candidate.updated.isoformat() if candidate.updated else None,
         "year": details.get("year"), "origins": details.get("origins", ["arXiv"]),
-        "citation_count": details.get("citations"), "importable": bool(candidate.arxiv_id),
-        "indexed_stats": {key: job.result[key] for key in ("pages", "chunks", "tables", "figures", "formulas", "summary")
-                          if ready and job.result and key in job.result},
-        "relevant": candidate.relevant, "selected": bool(candidate.import_id),
-        "import_id": candidate.import_id, "document_id": paper.id if paper else None,
-        "job_id": job.id if job else None, "status": status, "progress": 100 if ready else job.progress if job else 0,
-        "stage": job.stage if job else imported.status if imported else "discovered",
-        "message": job.message if job else imported.message if imported else "Select to approve download and ingestion",
-        "ready_seconds": max(0, (aware(job.updated_at) - aware(imported.approved_at)).total_seconds()) if ready and job and imported else None,
+        "citation_count": details.get("citations"), "citation_source": details.get("citation_source"),
+        "importable": bool(candidate.arxiv_id),
         **links}
 
 
-def candidate_payloads(db, candidates):
-    """Batch progress joins so a ten-card poll does not issue thirty lookups."""
-    ids = [candidate.import_id for candidate in candidates if candidate.import_id]
-    statement = select(PublicationImport, IngestionJob, Paper).where(PublicationImport.id.in_(ids))
+def _bookmark_key(candidate):
+    return f"arxiv:{candidate.arxiv_id}" if candidate.arxiv_id else f"scholar:{candidate.scholar_id}"
+
+
+def _load_imports(db, owner_id, ids):
+    statement = select(PublicationImport, IngestionJob, Paper).where(
+        PublicationImport.owner_id == owner_id, PublicationImport.id.in_(ids))
     rows = db.execute(_with_ingestion_progress(statement)).all() if ids else []
-    loaded = {imported.id: (imported, job, paper) for imported, job, paper in rows}
-    return [candidate_payload(db, candidate, loaded=loaded.get(candidate.import_id, (None, None, None))) for candidate in candidates]
+    return {imported.id: (imported, job, paper) for imported, job, paper in rows}
+
+
+def candidate_payloads(db, owner_id, candidates):
+    """Batch progress joins so a ten-card poll does not issue thirty lookups."""
+    if not candidates:
+        return []
+    keys = [_bookmark_key(candidate) for candidate in candidates]
+    bookmarks = db.scalars(select(PaperBookmark).where(
+        PaperBookmark.owner_id == owner_id, PaperBookmark.source_key.in_(keys)))
+    by_key = {bookmark.source_key: bookmark for bookmark in bookmarks}
+    ids = {candidate.import_id for candidate in candidates if candidate.import_id}
+    ids.update(bookmark.import_id for bookmark in by_key.values() if bookmark.import_id)
+    loaded = _load_imports(db, owner_id, ids)
+    results = []
+    for candidate, key in zip(candidates, keys):
+        bookmark = by_key.get(key)
+        import_id = candidate.import_id or (bookmark.import_id if bookmark else None)
+        results.append({
+            **_candidate_metadata(candidate), **_import_progress(*loaded.get(import_id, (None, None, None))),
+            "id": candidate.id, "relevant": candidate.relevant, "selected": bool(candidate.import_id),
+            "bookmark_id": bookmark.id if bookmark else None,
+        })
+    return results
 
 
 def store_candidates(db, run_id, papers):
@@ -91,7 +114,10 @@ def store_candidates(db, run_id, papers):
         if scholar_id and not record.scholar_id:
             record.scholar_id = scholar_id
         details = dict(record.discovery_metadata or {})
-        details.update({k: item[k] for k in ("year", "citations") if item.get(k) is not None})
+        if item.get("year") is not None:
+            details["year"] = item["year"]
+        if item.get("citations") is not None and (details.get("citation_source") != "Semantic Scholar" or item.get("citation_source") == "Semantic Scholar"):
+            details.update(citations=item["citations"], citation_source=item.get("citation_source"))
         details["origins"] = list(dict.fromkeys(details.get("origins", []) + item.get("origins", ["arXiv"])))
         record.discovery_metadata = details
         db.flush()
@@ -100,9 +126,46 @@ def store_candidates(db, run_id, papers):
     return records
 
 
-def approve_candidates(db, run, selected_ids):
-    """Reserve exact-version imports only from validated relevant selection cards."""
-    if not CONFIG.ARXIV_IMPORT_ENABLED:
+def _reserve_imports(db, owner_id, candidates):
+    """Reuse the owner's version reservations under the caller's user lock."""
+    if not candidates:
+        return {}
+    active = db.scalar(select(func.count()).select_from(PublicationImport).where(
+        PublicationImport.owner_id == owner_id, PublicationImport.status.in_(["queued", "acquiring", "retrying", "ingesting"])))
+    recent = db.scalar(select(func.count()).select_from(PublicationImport).where(
+        PublicationImport.owner_id == owner_id, PublicationImport.created_at > utc_now() - timedelta(hours=1)))
+    profile = extraction_profile()
+    reservations = {}
+    for candidate in candidates:
+        imported = db.scalar(select(PublicationImport).where(
+            PublicationImport.owner_id == owner_id, PublicationImport.arxiv_id == candidate.arxiv_id))
+        if imported is None:
+            if active >= CONFIG.INGESTION_MAX_PENDING_PER_USER or recent >= CONFIG.UPLOAD_LIMIT_PER_HOUR:
+                raise HTTPException(429, "Too many approved paper imports; wait before importing more")
+            imported = PublicationImport(owner_id=owner_id, arxiv_id=candidate.arxiv_id,
+                extractor=profile.extractor, ingestion_profile=ingestion_profile(profile))
+            db.add(imported)
+            active, recent = active + 1, recent + 1
+        elif imported.status == "ready" and imported.document_id:
+            previous_paper = db.get(Paper, imported.document_id)
+            if previous_paper and previous_paper.status == "deleted":
+                if active >= CONFIG.INGESTION_MAX_PENDING_PER_USER:
+                    raise HTTPException(429, "Too many papers are waiting to import")
+                imported.status, imported.attempts, imported.dispatched_at = "queued", 0, None
+                imported.job_id, imported.document_id = None, None
+                imported.available_at, imported.approved_at = utc_now(), utc_now()
+                imported.extractor, imported.ingestion_profile = profile.extractor, ingestion_profile(profile)
+                active += 1
+        if imported.paper_metadata is None:
+            imported.paper_metadata = _candidate_metadata(candidate)
+        db.flush()
+        reservations[candidate.id] = imported
+    return reservations
+
+
+def approve_candidates(db, run, selected_ids, *, include_metadata=False):
+    """Persist chat selections and authorize only verified arXiv downloads."""
+    if not CONFIG.ARXIV_IMPORT_ENABLED and not include_metadata:
         raise HTTPException(503, "arXiv imports are disabled")
     ids = sorted(set(selected_ids))
     if not 1 <= len(ids) <= CONFIG.ARXIV_IMPORT_LIMIT:
@@ -113,46 +176,80 @@ def approve_candidates(db, run, selected_ids):
         if previous != ids:
             raise HTTPException(409, "This discovery already has a different approved selection")
         return
-    if run.status != "awaiting_selection":
+    if run.status != "awaiting_selection" and not (include_metadata and run.status == "complete"):
         raise HTTPException(409, "This research run is not waiting for paper selection")
     if "candidate_order" in state and not set(ids).issubset(state["candidate_order"]):
         raise HTTPException(404, "A selected discovery result was not found")
     candidates = db.scalars(select(PublicationCandidate).where(PublicationCandidate.run_id == run.id, PublicationCandidate.relevant.is_(True), PublicationCandidate.id.in_(ids))).all()
     if {c.id for c in candidates} != set(ids):
         raise HTTPException(404, "A selected discovery result was not found")
-    if any(not c.arxiv_id for c in candidates):
+    if not include_metadata and any(not c.arxiv_id for c in candidates):
         raise HTTPException(422, "Automatic import requires a verified arXiv PDF for each selected paper")
     # Serialize quota checks and duplicate versions across simultaneous approvals.
     db.scalar(select(User).where(User.id == run.owner_id).with_for_update())
-    active = db.scalar(select(func.count()).select_from(PublicationImport).where(PublicationImport.owner_id == run.owner_id, PublicationImport.status.in_(["queued", "acquiring", "retrying", "ingesting"])))
-    recent = db.scalar(select(func.count()).select_from(PublicationImport).where(PublicationImport.owner_id == run.owner_id,
-        PublicationImport.created_at > utc_now() - timedelta(hours=1)))
-    profile = extraction_profile()
-    for candidate in candidates:
-        imported = db.scalar(select(PublicationImport).where(PublicationImport.owner_id == run.owner_id, PublicationImport.arxiv_id == candidate.arxiv_id))
-        if imported is None:
-            if active >= CONFIG.INGESTION_MAX_PENDING_PER_USER or recent >= CONFIG.UPLOAD_LIMIT_PER_HOUR:
-                raise HTTPException(429, "Too many approved paper imports; wait before approving more")
-            imported = PublicationImport(owner_id=run.owner_id, arxiv_id=candidate.arxiv_id,
-                extractor=profile.extractor, ingestion_profile=ingestion_profile(profile))
-            db.add(imported)
-            db.flush()
-            active, recent = active + 1, recent + 1
-        elif imported.status == "ready" and imported.document_id:
-            previous_paper = db.get(Paper, imported.document_id)
-            if previous_paper and previous_paper.status == "deleted":
-                if active >= CONFIG.INGESTION_MAX_PENDING_PER_USER:
-                    raise HTTPException(429, "Too many papers are waiting to import")
-                # This new explicit approval can restore a deliberately deleted
-                # version without silently rebuilding a still-ready library.
-                imported.status, imported.attempts, imported.dispatched_at = "queued", 0, None
-                imported.job_id, imported.document_id = None, None
-                imported.available_at, imported.approved_at = utc_now(), utc_now()
-                imported.extractor, imported.ingestion_profile = profile.extractor, ingestion_profile(profile)
-                active += 1
-        candidate.import_id = imported.id
+    eligible = [candidate for candidate in candidates if candidate.arxiv_id] if CONFIG.ARXIV_IMPORT_ENABLED else []
+    imports = _reserve_imports(db, run.owner_id, eligible)
+    for candidate in eligible:
+        candidate.import_id = imports[candidate.id].id
+    if run.status == "complete" and imports:
+        run.status, run.message = "importing", "Approved papers are importing"
     state["approved_ids"], state["approved_at"] = ids, utc_now().isoformat()
     run.flow_state = state
+
+
+def bookmark_candidate(db, run, candidate):
+    """Save an owned result and queue any verified PDF independently of the chat."""
+    owner_id = run.owner_id
+    db.scalar(select(User).where(User.id == owner_id).with_for_update())
+    key = _bookmark_key(candidate)
+    bookmark = db.scalar(select(PaperBookmark).where(PaperBookmark.owner_id == owner_id, PaperBookmark.source_key == key))
+    if bookmark is None:
+        bookmark = PaperBookmark(owner_id=owner_id, source_key=key, paper_metadata=_candidate_metadata(candidate))
+        db.add(bookmark)
+    if candidate.arxiv_id and not bookmark.import_id:
+        if candidate.import_id:
+            bookmark.import_id = candidate.import_id
+        elif CONFIG.ARXIV_IMPORT_ENABLED:
+            bookmark.import_id = _reserve_imports(db, owner_id, [candidate])[candidate.id].id
+    db.flush()
+    return bookmark
+
+
+def library_cards(db, owner_id):
+    """Return owned PDF cards and saved entries with import status."""
+    documents = db.scalars(select(Paper).where(
+        Paper.owner_id == owner_id, Paper.collection == CONFIG.QDRANT_COLLECTION, Paper.status != "deleted",
+    ).order_by(Paper.created_at.desc())).all()
+    bookmarks = db.scalars(select(PaperBookmark).where(PaperBookmark.owner_id == owner_id)
+                           .order_by(PaperBookmark.created_at.desc())).all()
+    statement = select(PublicationImport, IngestionJob, Paper).where(
+        PublicationImport.owner_id == owner_id).order_by(PublicationImport.created_at.desc())
+    rows = db.execute(_with_ingestion_progress(statement)).all()
+    imports = {row[0].id: row for row in rows}
+    bookmark_ids = {bookmark.import_id: bookmark.id for bookmark in bookmarks if bookmark.import_id}
+    missing_metadata = [imported.id for imported, _, _ in rows if imported.paper_metadata is None]
+    legacy_candidates = db.scalars(select(PublicationCandidate).where(PublicationCandidate.import_id.in_(missing_metadata))
+                                    .order_by(PublicationCandidate.id)).all() if missing_metadata else []
+    legacy = {candidate.import_id: _candidate_metadata(candidate) for candidate in legacy_candidates}
+    document_imports, pending = {}, []
+    for imported, job, paper in rows:
+        if paper and (paper.status == "deleted" or paper.collection != CONFIG.QDRANT_COLLECTION):
+            continue
+        metadata = imported.paper_metadata or legacy.get(imported.id) or {
+            "title": imported.arxiv_id, "arxiv_id": imported.arxiv_id, **paper_urls(imported.arxiv_id),
+        }
+        card = {**metadata, **_import_progress(imported, job, paper), "bookmark_id": bookmark_ids.get(imported.id)}
+        if paper:
+            document_imports.setdefault(paper.id, card)
+        else:
+            pending.append({**card, "id": imported.id})
+    cards = pending + [{**paper_payload(paper), "document_id": paper.id, **document_imports.get(paper.id, {})}
+                       for paper in documents]
+    saved = [{
+        **bookmark.paper_metadata, **_import_progress(*imports.get(bookmark.import_id, (None, None, None))),
+        "id": bookmark.id, "bookmark_id": bookmark.id,
+    } for bookmark in bookmarks]
+    return {"papers": cards, "saved": saved}
 
 
 def approved_scope(db, owner_id, source_run_id, publication_ids=None):
@@ -173,7 +270,7 @@ def approved_scope(db, owner_id, source_run_id, publication_ids=None):
         rows = [row for row in rows if row[0].id in ids]
     papers, included, excluded = [], [], []
     for candidate, imported, job, paper in rows:
-        row = candidate_payload(db, candidate, loaded=(imported, job, paper))
+        row = _import_progress(imported, job, paper)
         if row["status"] == "ready" and paper and paper.status == "ready" and paper.owner_id == owner_id and paper.collection == CONFIG.QDRANT_COLLECTION:
             papers.append(paper)
             included.append({"publication_id": candidate.id, "document_id": paper.id, "title": candidate.title})

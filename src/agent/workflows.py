@@ -121,11 +121,7 @@ class PublicationWorkflow:
             if gaps:
                 answer += " Search limits: " + " ".join(gaps)
             return {"result": {"answer": answer, "sources": [], "discovery_gaps": gaps}}
-        available = [paper.id for paper in papers if paper.arxiv_id]
-        if not available or not CONFIG.ARXIV_IMPORT_ENABLED:
-            message = "Automatic imports are disabled." if available else "These results have no verified arXiv PDF for automatic import."
-            return {"result": {"answer": f"Review the discovered papers below. {message}", "sources": []}}
-        interrupt({"kind": "paper_selection", "message": "Choose the papers to download and ingest", "candidate_ids": available})
+        interrupt({"kind": "paper_selection", "message": "Choose which papers to show in chat", "candidate_ids": [paper.id for paper in papers]})
         with self.factory() as db:
             run = self.lookup(db, owner_id, run_id)
             if not run.flow_state.get("approved_ids"):
@@ -137,15 +133,15 @@ class PublicationWorkflow:
         run, _ = self.guard(owner_id, run_id)
         with self.factory() as db:
             records = db.scalars(select(PublicationCandidate).where(PublicationCandidate.run_id == run_id, PublicationCandidate.id.in_(run.flow_state["approved_ids"]))).all()
-            imports = {record.import_id for record in records}
-            if None in imports:
-                raise StopResearch("Approved import reservations are incomplete", "failed")
+            imports = {record.import_id for record in records if record.import_id}
         for import_id in imports:
             try:
                 self.import_publisher(import_id)
             except Exception:
                 pass  # SQL outbox dispatch recovers independently of this node.
-        return {"result": {"answer": f"Approved {len(records)} papers for background import. Ready papers can answer questions while the others load.", "sources": [], "import_dispatch": True}}
+        answer = (f"Approved {len(imports)} papers for background import." if imports
+                  else "The selected papers are available to review in chat.")
+        return {"result": {"answer": answer, "sources": [], "import_dispatch": bool(imports)}}
 
     def evidence_check(self, owner_id, run_id, state):
         """Check original subquestions/comparison against actual retrieved chunk text."""

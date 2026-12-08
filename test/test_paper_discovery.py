@@ -6,7 +6,7 @@ from unittest.mock import patch
 import requests
 
 from src.core.config import CONFIG
-from src.discovery.paper_search import GRAPH, PaperDiscovery
+from src.discovery.paper_search import ARXIV_DOI, GRAPH, OPENALEX_WORKS, PaperDiscovery
 
 
 def paper(letter, year=2024, arxiv=None):
@@ -49,6 +49,9 @@ class DiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(set(rows), {c * 40 for c in "abce"})
         self.assertEqual(rows["b" * 40]["origins"], ["Tavily", "Forward citation"])
         self.assertEqual(rows["a" * 40]["arxiv_id"], "2401.12345v3")
+        self.assertEqual(rows["a" * 40]["citations"], 11)
+        self.assertEqual(rows["a" * 40]["citation_source"], "Semantic Scholar")
+        self.assertNotIn(OPENALEX_WORKS, [call.args[1] for call in self.fetch.call_args_list])
         self.assertNotIn("arxiv_id", rows["b" * 40])
         self.resolve.assert_called_once_with(["2401.12345"])
 
@@ -65,9 +68,32 @@ class DiscoveryTransportTests(unittest.TestCase):
         def response(method, url, **kwargs):
             if url.startswith(GRAPH):
                 raise requests.HTTPError("rate limited")
+            if url == OPENALEX_WORKS:
+                self.assertEqual(kwargs["params"]["filter"], "doi:" + ARXIV_DOI + "2401.12345")
+                return {"results": [{"doi": ARXIV_DOI + "2401.12345", "cited_by_count": 12}]}
             return {"results": [{"url": "https://arxiv.org/abs/2401.12345", "title": "Paper A"}]}
         self.fetch.side_effect = response
         self.resolve.return_value = [{"arxiv_id": "2401.12345v1", "published": "2024-01-01"}]
         result = self.client.search(["AI agents"], {})
         self.assertEqual(result.papers[0]["origins"], ["Tavily"])
+        self.assertEqual(result.papers[0]["citations"], 12)
+        self.assertEqual(result.papers[0]["citation_source"], "OpenAlex")
         self.assertTrue(any("Semantic Scholar" in gap for gap in result.gaps))
+
+    def test_arxiv_fallback_matches_journal_copy_and_preserves_known_zero(self):
+        self.enterContext(patch.object(CONFIG, "TAVILY_API_KEY", None))
+        self.enterContext(patch.object(self.client.arxiv, "search", return_value=[
+            {"arxiv_id": "2401.12345v3"}, {"arxiv_id": "2402.02345v1"}, {"arxiv_id": "2403.03456v2"},
+        ]))
+        self.fetch.side_effect = [
+            {"data": []},
+            {"results": [
+                {"doi": "https://doi.org/10.1234/journal.article", "cited_by_count": 19,
+                 "locations": [{"landing_page_url": "http://arxiv.org/abs/2401.12345"}]},
+                {"doi": ARXIV_DOI + "2402.02345", "cited_by_count": 0},
+                {"doi": ARXIV_DOI + "2403.03456", "cited_by_count": None},
+            ]},
+        ]
+        result = self.client.search(["AI agents"], {})
+        self.assertEqual([item.get("citations") for item in result.papers], [19, 0, None])
+        self.assertEqual(self.fetch.call_count, 2)

@@ -28,8 +28,8 @@ from src.core.database import session_factory as default_session_factory
 from src.workers.jobs import ACTIVE, aware, ensure_user, job_payload, paper_payload, publish_job, reserve_upload
 from src.core.models import Chat, IngestionJob, Message, Paper, utc_now
 from src.agent.service import ResearchService, owned_run, run_payload
-from src.core.models import ResearchRun, PublicationImport, PublicationCandidate
-from src.discovery.publications import approved_scope, disclose_scope
+from src.core.models import PaperBookmark, ResearchRun, PublicationImport, PublicationCandidate
+from src.discovery.publications import approved_scope, bookmark_candidate, disclose_scope, library_cards
 from src.workers.acquisition import publish_import
 
 logger = logging.getLogger(__name__)
@@ -130,6 +130,7 @@ class PaperApproval(BaseModel):
     """Approve only persisted candidate IDs, never arbitrary download targets."""
 
     selected_ids: list[UUID] = Field(min_length=1, max_length=20)
+    include_metadata: bool = False
 
 
 class ChatRequest(BaseModel):
@@ -215,6 +216,37 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
         papers = db.scalars(select(Paper).where(Paper.owner_id == identity.user_id, Paper.collection == CONFIG.QDRANT_COLLECTION, Paper.status != "deleted").order_by(Paper.created_at.desc())).all()
         ready = [paper.file_name for paper in papers if paper.status == "ready"]
         return {"documents": [paper_payload(paper) for paper in papers], "Documents": ready, "Total Documents": len(ready)}
+
+    @application.get("/paper-library")
+    def paper_library(identity: Identity, db: Db):
+        return library_cards(db, identity.user_id)
+
+    @application.put("/research-runs/{run_id}/papers/{paper_id}/bookmark")
+    def save_discovery_paper(run_id: UUID, paper_id: UUID, request: Request, identity: Identity, db: Db):
+        """Only a persisted, relevant result from this owner's discovery can be saved."""
+        run = owned_run(db, identity.user_id, str(run_id))
+        paper = db.scalar(select(PublicationCandidate).where(
+            PublicationCandidate.id == str(paper_id), PublicationCandidate.run_id == run.id,
+            PublicationCandidate.relevant.is_(True)))
+        order = run.flow_state.get("candidate_order")
+        if run.workflow != "discover" or paper is None or (order is not None and paper.id not in order):
+            raise HTTPException(404, "Discovery paper not found")
+        bookmark = bookmark_candidate(db, run, paper)
+        bookmark_id, import_id = bookmark.id, bookmark.import_id
+        db.commit()
+        if import_id and CONFIG.ARXIV_IMPORT_ENABLED:
+            try:
+                request.app.state.research.import_publisher(import_id)
+            except Exception:
+                logger.warning("Bookmark import %s left in the acquisition outbox", import_id)
+        return {"id": bookmark_id, "import_id": import_id}
+
+    @application.delete("/paper-library/bookmarks/{bookmark_id}")
+    def remove_bookmark(bookmark_id: UUID, identity: Identity, db: Db):
+        db.execute(delete(PaperBookmark).where(
+            PaperBookmark.id == str(bookmark_id), PaperBookmark.owner_id == identity.user_id))
+        db.commit()
+        return {"message": "Bookmark removed"}
 
     @application.post("/documents/upload", status_code=202)
     async def upload(request: Request, identity: Identity, db: Db, file: UploadFile = File(...), force: bool = False):
@@ -425,7 +457,8 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
     @application.post("/research-runs/{run_id}/approve")
     def approve_research(run_id: UUID, payload: PaperApproval, request: Request, identity: Identity):
         """Record selection/consent, then resume only this owned selection interrupt."""
-        return request.app.state.research.approve(identity.user_id, str(run_id), [str(value) for value in payload.selected_ids])
+        return request.app.state.research.approve(identity.user_id, str(run_id), [str(value) for value in payload.selected_ids],
+                                                  include_metadata=payload.include_metadata)
 
     @application.post("/publication-imports/{import_id}/retry")
     def retry_import(import_id: UUID, identity: Identity, db: Db):
