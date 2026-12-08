@@ -14,3 +14,7 @@ ragas
 fastapi
 uvicorn
 fastembed
+pydantic_settings
+SQLAlchemy>=2.0,<2.1
+alembic>=1.14,<2
+psycopg[binary]>=3.2,<4
