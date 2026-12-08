@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Icon from "./Icons";
 import PaperCard from "./PaperCard";
 import { pendingPaperStatuses } from "./paperStatus";
+import { uploadPaper } from "./uploadPaper";
 import useApi from "./useApi";
 
 /** Display durable private papers/jobs; reloading does not lose processing state. */
@@ -67,16 +68,14 @@ export default function KnowledgeBase({ onMenu, onUnbookmark, importsEnabled }) 
   }
 
   /** Acceptance is quick; extraction continues through the durable worker queue. */
-  async function uploadPaper(event) {
+  async function handleUpload(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    const form = new FormData();
-    form.append("file", file);
     setUploading(true);
     setError("");
     try {
-      await api("/documents/upload", { method: "POST", body: form });
+      await uploadPaper(api, file);
       setRefreshVersion((value) => value + 1);
     } catch (failure) {
       setError(failure.message);
@@ -97,7 +96,7 @@ export default function KnowledgeBase({ onMenu, onUnbookmark, importsEnabled }) 
             <p>Add papers to your private library. Ready papers remain available while others process.</p>
           </div>
           <button className="primary-button" onClick={() => fileInputRef.current?.click()} disabled={uploading}><Icon name="upload" />{uploading ? "Uploading…" : "Add paper"}</button>
-          <input ref={fileInputRef} type="file" accept="application/pdf,.pdf" hidden onChange={uploadPaper} />
+          <input ref={fileInputRef} type="file" accept="application/pdf,.pdf" hidden onChange={handleUpload} />
         </div>
         {error && <div className="inline-error" role="alert"><span>{error}</span><button onClick={() => { setError(""); setRefreshVersion((value) => value + 1); }}>Retry</button></div>}
         <div className="library-toolbar paper-library-toolbar">
