@@ -108,8 +108,11 @@ services:
     restart: unless-stopped
 
   frontend:
-    build: ./frontend
-    container_name: paperforge-frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_CLERK_PUBLISHABLE_KEY: ${VITE_CLERK_PUBLISHABLE_KEY:-}
+    container_name: openpaper-frontend
     ports:
       - "3000:80"
     depends_on:

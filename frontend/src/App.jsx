@@ -1,88 +1,584 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { UserButton, useClerk, useUser } from "@clerk/react";
+import useApi from "./useApi";
 import Chat from "./Chat";
 import KnowledgeBase from "./KnowledgeBase";
+import Icon, { OpenPaperMark } from "./Icons";
+import PublicationPanel from "./PublicationPanel";
+import ChatThreadActions, { ChatChangeDialog, ChatShareDialog } from "./ChatThreadActions";
+import "./Workspace.css";
+
+const historyDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+const millisecondsPerDay = 86_400_000;
+
+function localCalendarDay(date) {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / millisecondsPerDay;
+}
+
+function updateRun(runs, updated) {
+  return [updated, ...runs.filter((run) => run.id !== updated.id)];
+}
 
 export default function App() {
+  const api = useApi();
+  const clerk = useClerk();
+  const { user } = useUser();
+  const [recentThreads, setRecentThreads] = useState([]);
+  const [historyStatus, setHistoryStatus] = useState("loading");
+  const [chatId, setChatId] = useState(null);
+  const [chatView, setChatView] = useState(0);
+  const [messages, setMessages] = useState([]);
+  const [streamingReply, setStreamingReply] = useState(null);
+  const [sendingMode, setSendingMode] = useState(null);
+  const sending = sendingMode !== null;
+  const [loadingChat, setLoadingChat] = useState(false);
+  const [error, setError] = useState("");
+  const [researchEnabled, setResearchEnabled] = useState(false);
+  const [chatMode, setChatMode] = useState("Quick answer");
+  const [activeResearchId, setActiveResearchId] = useState(null);
+  const [researchRuns, setResearchRuns] = useState([]);
+  const researchRun = researchRuns.find((run) => run.id === activeResearchId);
+  const [features, setFeatures] = useState({});
+  const [publicationRun, setPublicationRun] = useState(null);
+  const [publicationIds, setPublicationIds] = useState(null);
+  const [usePublications, setUsePublications] = useState(true);
+  const [discoveryRuns, setDiscoveryRuns] = useState([]);
+  const [approving, setApproving] = useState(false);
+  const selectionVersion = useRef(0);
   const [page, setPage] = useState("chat");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const historyRef = useRef(null);
+  const shareRef = useRef(null);
+  const threadListVersion = useRef(0);
+  const [threadAction, setThreadAction] = useState(null);
 
-  // load messages from localStorage on startup
-  const [messages, setMessages] = useState(() => {
-    const saved = localStorage.getItem("chat_messages");
-    return saved ? JSON.parse(saved) : [];
-  });
+  function openHistory() {
+    const dialog = historyRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }
 
-  // save to localStorage whenever messages change
+  function openShare() {
+    const dialog = shareRef.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
+  const refreshThreads = useCallback(async (signal) => {
+    const version = ++threadListVersion.current;
+    const { chats } = await api("/chats", { signal });
+    if (version !== threadListVersion.current || signal?.aborted) return;
+    setRecentThreads(chats);
+    setHistoryStatus("ready");
+  }, [api]);
+
   useEffect(() => {
-    localStorage.setItem("chat_messages", JSON.stringify(messages));
-  }, [messages]);
+    const controller = new AbortController();
+    // Browser-only legacy chats cannot establish an owner; never auto-import them.
+    localStorage.removeItem("chat_messages");
+    refreshThreads(controller.signal).catch((failure) => {
+      if (failure.name !== "AbortError") setHistoryStatus("error");
+    });
+    api("/research-runs/config", { signal: controller.signal }).then((config) => {
+      setResearchEnabled(config.enabled);
+      setFeatures(config);
+    }).catch((failure) => {
+      if (failure.name !== "AbortError") setError(failure.message);
+    });
+    return () => controller.abort();
+  }, [api, refreshThreads]);
+
+  const runId = researchRun?.id;
+  const runStatus = researchRun?.status;
+  useEffect(() => {
+    if (!runId || (!["queued", "running"].includes(runStatus) && !(runStatus === "waiting_papers" && sending))) return;
+    const controller = new AbortController();
+    const version = selectionVersion.current;
+    let polling = false;
+    // Poll status only. Reloading never silently starts another provider call.
+    const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const updated = await api(`/research-runs/${runId}`, { signal: controller.signal });
+        if (version !== selectionVersion.current || controller.signal.aborted) return;
+        if (["complete", "failed", "cancelled", "stopped", "awaiting_selection"].includes(updated.status)) {
+          // Let the active request display the final reply when it finishes.
+          if (sending) return;
+          const [saved] = await Promise.all([api(`/chats/${updated.chat_id}`, { signal: controller.signal }), refreshThreads(controller.signal)]);
+          if (version === selectionVersion.current && !controller.signal.aborted) {
+            setMessages(saved.messages);
+          }
+        }
+        if (version !== selectionVersion.current || controller.signal.aborted) return;
+        setResearchRuns((current) => updateRun(current, updated));
+        if (updated.workflow === "discover") setPublicationRun((current) => current?.id === updated.id ? updated : current);
+      } catch (failure) {
+        if (failure.name !== "AbortError" && version === selectionVersion.current) setError(failure.message);
+      } finally {
+        polling = false;
+      }
+    }, 1500);
+    return () => { clearInterval(timer); controller.abort(); };
+  }, [api, refreshThreads, runId, runStatus, sending]);
+
+  const publicationRunId = publicationRun?.id;
+  const publicationStatus = publicationRun?.status;
+  useEffect(() => {
+    if (!publicationRunId) return;
+    const controller = new AbortController();
+    const version = selectionVersion.current;
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        const updated = await api(`/research-runs/${publicationRunId}`, { signal: controller.signal });
+        if (version === selectionVersion.current && !controller.signal.aborted) {
+          setPublicationRun(updated);
+          if (updated.status !== "running" && updated.status !== "queued") {
+            setResearchRuns((current) => current.some((run) => run.id === updated.id) ? updateRun(current, updated) : current);
+          }
+        }
+      } catch (failure) {
+        if (failure.name !== "AbortError" && version === selectionVersion.current) setError(failure.message);
+      } finally { polling = false; }
+    }, publicationStatus === "importing" ? 1500 : 10000);
+    return () => { clearInterval(timer); controller.abort(); };
+  }, [api, publicationRunId, publicationStatus]);
+
+  /** Keep activity attached to its turn when the user sends another question. */
+  function rememberRun(run) {
+    setActiveResearchId(run.id);
+    setResearchRuns((current) => updateRun(current, run));
+    if (run.workflow === "discover") {
+      if (publicationRun?.id !== run.id) {
+        setPublicationIds(null);
+        setUsePublications(true);
+      }
+      setPublicationRun(run);
+      setDiscoveryRuns((current) => [run, ...current.filter((item) => item.id !== run.id)]);
+    }
+  }
+
+  function navigate(destination) {
+    setPage(destination);
+    setMobileSidebarOpen(false);
+  }
+
+  function openSettings() {
+    setMobileSidebarOpen(false);
+    clerk.openUserProfile({ appearance: { variables: {
+      colorBackground: "#101010",
+      colorForeground: "#f5f5f5",
+      colorMutedForeground: "#a1a1a1",
+      colorInput: "#161616",
+      colorInputForeground: "#f5f5f5",
+      colorBorder: "#292929",
+      colorPrimary: "#f5f5f5",
+      colorPrimaryForeground: "#101010",
+      colorNeutral: "#ffffff",
+    } } });
+  }
+
+  function newChat() {
+    selectionVersion.current += 1;
+    setChatView((view) => view + 1);
+    setChatId(null);
+    setMessages([]);
+    setStreamingReply(null);
+    setSendingMode(null);
+    setLoadingChat(false);
+    setError("");
+    setActiveResearchId(null);
+    setPublicationRun(null);
+    setPublicationIds(null);
+    setUsePublications(true);
+    setApproving(false);
+    setDiscoveryRuns([]);
+    setResearchRuns([]);
+    setChatMode("Quick answer");
+    navigate("chat");
+  }
+
+  /** Restore canonical saved messages; ignore stale responses after a thread switch. */
+  async function openChat(id) {
+    const version = ++selectionVersion.current;
+    setChatView((view) => view + 1);
+    setChatId(id);
+    setMessages([]);
+    setStreamingReply(null);
+    setLoadingChat(true);
+    setSendingMode(null);
+    setError("");
+    setActiveResearchId(null);
+    setPublicationRun(null);
+    setPublicationIds(null);
+    setUsePublications(true);
+    setApproving(false);
+    setResearchRuns([]);
+    setDiscoveryRuns([]);
+    setChatMode("Quick answer");
+    navigate("chat");
+    try {
+      const [data, research] = await Promise.all([api(`/chats/${id}`), api(`/research-runs?chat_id=${id}`)]);
+      if (version === selectionVersion.current) {
+        setMessages(data.messages);
+        setActiveResearchId(research.runs[0]?.id ?? null);
+        setResearchRuns(research.runs);
+        setDiscoveryRuns(research.runs.filter((run) => run.workflow === "discover"));
+        const sourceId = research.runs[0]?.publication_run_id || research.runs.find((run) => run.workflow === "discover")?.id;
+        if (sourceId) {
+          const source = await api(`/research-runs/${sourceId}`);
+          if (version === selectionVersion.current) {
+            setPublicationRun(source);
+            if (source.papers.some((paper) => paper.selected) && researchEnabled) setChatMode("Research");
+          }
+        }
+      }
+    } catch (failure) {
+      if (version === selectionVersion.current) setError(failure.message);
+    } finally {
+      if (version === selectionVersion.current) setLoadingChat(false);
+    }
+  }
+
+  function receiveReply(version, requestId, { text }) {
+    if (version !== selectionVersion.current) return;
+    setStreamingReply((reply) => ({
+      role: "assistant",
+      request_id: requestId,
+      text: reply?.request_id === requestId ? reply.text + text : text,
+    }));
+  }
+
+  async function showSavedMessages(saved, version, finishedResearch) {
+    if (version !== selectionVersion.current) return;
+    if (finishedResearch?.status === "complete" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const answer = saved.messages.find((message) =>
+        message.role === "assistant" && message.request_id === finishedResearch.request_id);
+      const characters = Array.from(answer?.text ?? "");
+      const chunkSize = Math.max(5, Math.ceil(characters.length / 80));
+      for (let start = 0; start + chunkSize < characters.length && !document.hidden; start += chunkSize) {
+        if (version !== selectionVersion.current) return;
+        receiveReply(version, answer.request_id, { text: characters.slice(start, start + chunkSize).join("") });
+        await new Promise((resolve) => setTimeout(resolve, 32));
+      }
+    }
+    if (version === selectionVersion.current) setMessages(saved.messages);
+  }
+
+  /** Persist turns on the server; local state is only an optimistic display. */
+  async function sendQuestion(question, documentIds, mode, findPapers = false) {
+    if (sending || loadingChat) return;
+    if (!findPapers && usePublications && publicationRun?.status === "awaiting_selection" && !publicationRun.papers.some((paper) => paper.selected)) {
+      setError("Approve the selected papers first, or uncheck the selection scope to question your existing library.");
+      return;
+    }
+    const version = selectionVersion.current;
+    const requestId = crypto.randomUUID();
+    setMessages((current) => [...current, { role: "user", text: question, request_id: requestId, created_at: new Date().toISOString() }]);
+    setSendingMode(mode);
+    setError("");
+    setActiveResearchId(null);
+    let targetId = chatId;
+    try {
+      if (!targetId) {
+        const created = await api("/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: question.slice(0, 100) }) });
+        targetId = created.id;
+        if (version !== selectionVersion.current) return;
+        setChatId(targetId);
+      }
+      const body = { query: question, chat_id: targetId, request_id: requestId, document_ids: findPapers ? null : documentIds, workflow: findPapers ? "discover" : "auto" };
+      if (!findPapers && usePublications && publicationRun?.papers.some((paper) => paper.selected)) {
+        body.publication_run_id = publicationRun.id;
+        body.publication_ids = publicationIds;
+        body.document_ids = null;
+        body.workflow = "library";
+      }
+      let finishedResearch;
+      if (mode === "Research") {
+        const created = await api("/research-runs", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        if (version === selectionVersion.current) rememberRun(created);
+        finishedResearch = await api(`/research-runs/${created.id}/resume`, { method: "POST" });
+        if (version === selectionVersion.current) rememberRun(finishedResearch);
+      } else await api("/query", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }, (event) => receiveReply(version, requestId, event));
+      const [saved] = await Promise.all([api(`/chats/${targetId}`), refreshThreads()]);
+      await showSavedMessages(saved, version, finishedResearch);
+    } catch (failure) {
+      if (version === selectionVersion.current) {
+        setError(failure.message);
+        if (targetId) {
+          try {
+            const saved = await api(`/chats/${targetId}`);
+            if (version === selectionVersion.current) setMessages(saved.messages);
+          } catch { /* Preserve the error if the server is temporarily unavailable. */ }
+        }
+      }
+    } finally {
+      if (version === selectionVersion.current) {
+        setStreamingReply(null);
+        setSendingMode(null);
+      }
+    }
+  }
+
+  /** Resume only on explicit user action; the server owns the saved graph state. */
+  async function resumeResearch(run = researchRun) {
+    if (!run || sending) return;
+    const version = selectionVersion.current;
+    setActiveResearchId(run.id);
+    setSendingMode("Research");
+    setError("");
+    try {
+      const finished = await api(`/research-runs/${run.id}/resume`, { method: "POST" });
+      if (version === selectionVersion.current) rememberRun(finished);
+      const saved = await api(`/chats/${finished.chat_id}`);
+      await showSavedMessages(saved, version, finished);
+    } catch (failure) {
+      if (version === selectionVersion.current) setError(failure.message);
+    } finally {
+      if (version === selectionVersion.current) {
+        setStreamingReply(null);
+        setSendingMode(null);
+      }
+    }
+  }
+
+  /** Request cancellation while a provider call may still be finishing. */
+  async function cancelResearch(run = researchRun) {
+    if (!run) return;
+    const version = selectionVersion.current;
+    try {
+      const updated = await api(`/research-runs/${run.id}/cancel`, { method: "POST" });
+      if (version === selectionVersion.current) rememberRun(updated);
+    } catch (failure) {
+      if (version === selectionVersion.current) setError(failure.message);
+    }
+  }
+
+  /** One explicit approval authorizes just the checked saved candidate IDs. */
+  async function approvePapers(ids) {
+    if (!publicationRun || approving) return;
+    const version = selectionVersion.current;
+    setApproving(true);
+    setError("");
+    try {
+      const updated = await api(`/research-runs/${publicationRun.id}/approve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ selected_ids: ids }) });
+      if (version === selectionVersion.current) {
+        rememberRun(updated);
+        setPublicationIds(ids);
+        setChatMode("Research");
+      }
+    } catch (failure) {
+      if (version === selectionVersion.current) setError(failure.message);
+    } finally {
+      if (version === selectionVersion.current) setApproving(false);
+    }
+  }
+
+  /** Reload a prior discovery without changing its saved selection or approvals. */
+  async function openDiscovery(id) {
+    const version = selectionVersion.current;
+    try {
+      const source = await api(`/research-runs/${id}`);
+      if (version === selectionVersion.current) {
+        setPublicationRun(source);
+        setPublicationIds(null);
+      }
+    } catch (failure) {
+      if (version === selectionVersion.current) setError(failure.message);
+    }
+  }
+
+  /** Retry an already-approved failed version; no new source is authorized. */
+  async function retryPaper(id) {
+    const version = selectionVersion.current;
+    try {
+      await api(`/publication-imports/${id}/retry`, { method: "POST" });
+      const source = await api(`/research-runs/${publicationRun.id}`);
+      if (version === selectionVersion.current) setPublicationRun(source);
+    } catch (failure) {
+      if (version === selectionVersion.current) setError(failure.message);
+    }
+  }
+
+  async function updateThread(id, changes) {
+    const updated = await api(`/chats/${id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(changes),
+    });
+    threadListVersion.current += 1;
+    setRecentThreads((current) => current.map((thread) => thread.id === id ? updated : thread)
+      .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at)));
+    refreshThreads().catch(() => {});
+  }
+
+  function handleThreadAction(action, thread) {
+    if (action === "share") return openShare();
+    if (action === "star") return updateThread(thread.id, { starred: !thread.starred });
+    setThreadAction({ action, thread });
+  }
+
+  async function confirmThreadAction(action, id, title) {
+    if (action === "rename") return updateThread(id, { title });
+    const version = selectionVersion.current;
+    await api(`/chats/${id}`, { method: "DELETE" });
+    threadListVersion.current += 1;
+    setRecentThreads((current) => current.filter((thread) => thread.id !== id));
+    refreshThreads().catch(() => {});
+    if (chatId === id && version === selectionVersion.current) newChat();
+  }
 
   return (
-    <div style={{ background: "#0a0a0a", minHeight: "100vh" }}>
-
-      <nav style={styles.nav}>
-        <button
-          className="nav-btn"
-          style={{ ...styles.navBtn, ...(page === "chat" ? styles.active : {}) }}
-          onClick={() => setPage("chat")}
-        >
-          Chat
-        </button>
-        <button
-          className="nav-btn"
-          style={{ ...styles.navBtn, ...(page === "kb" ? styles.active : {}) }}
-          onClick={() => setPage("kb")}
-        >
-          Knowledge Base
-        </button>
-
-        {messages.length > 0 && (
-          <button
-            className="nav-btn"
-            style={{ ...styles.navBtn, position: "absolute", right: "24px", color: "#555" }}
-            onClick={() => {
-              setMessages([]);
-              localStorage.removeItem("chat_messages");
-              setPage("chat");
-            }}
-          >
-            New Chat
+    <div className={`app-shell openpaper-workspace ${sidebarCollapsed ? "openpaper-sidebar-collapsed" : ""}`}>
+      {mobileSidebarOpen && <button className="sidebar-scrim" aria-label="Close menu" onClick={() => setMobileSidebarOpen(false)} />}
+      <aside className={`sidebar ${mobileSidebarOpen ? "mobile-open" : ""}`}>
+        <div className="sidebar-topline">
+          <button className="brand-button" type="button" onClick={newChat} aria-label="OpenPaper home">
+            <OpenPaperMark size={24} />
+            <span className="brand-name">OpenPaper</span>
           </button>
-          )}
-      </nav>
+          <button
+            className="workspace-sidebar-toggle"
+            type="button"
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!sidebarCollapsed}
+            aria-controls="workspace-sidebar-panel"
+            onClick={() => setSidebarCollapsed((value) => !value)}
+          >
+            <Icon name="panel" size={17} />
+          </button>
+          <button className="workspace-sidebar-close" type="button" aria-label="Close navigation" onClick={() => setMobileSidebarOpen(false)}>
+            <Icon name="x" size={19} />
+          </button>
+        </div>
 
-      {page === "chat" ? (
-        <Chat messages={messages} setMessages={setMessages} />
-      ) : (
-        <KnowledgeBase />
-      )}
+        <div className="workspace-sidebar-panel" id="workspace-sidebar-panel">
+          <nav className="sidebar-nav" aria-label="Main navigation">
+            <button className="new-chat-button" aria-label="New chat" title="New chat" onClick={newChat}>
+              <Icon name="plus" />
+              <span>New chat</span>
+            </button>
+            <button className="sidebar-nav-item" type="button" aria-label="Search" title="Search" aria-haspopup="dialog" onClick={openHistory}>
+              <Icon name="search" />
+              <span>Search</span>
+            </button>
+            <button className={`sidebar-nav-item ${page === "kb" ? "active" : ""}`} aria-label="Paper Library" title="Paper Library" onClick={() => navigate("kb")} aria-current={page === "kb" ? "page" : undefined}>
+              <Icon name="layers" />
+              <span>Paper Library</span>
+            </button>
+            <details className="sidebar-recents">
+              <summary className="sidebar-nav-item">
+                <span>Recents</span>
+                <Icon className="sidebar-recents-chevron" name="chevronDown" size={15} />
+              </summary>
+              {recentThreads.length > 0 ? (
+                <ul className="sidebar-recent-list" aria-label="Latest chats">
+                  {recentThreads.slice(0, 5).map((thread) => (
+                    <li className="chat-list-row" key={thread.id}>
+                      <button
+                        className="sidebar-recent-chat"
+                        type="button"
+                        title={thread.title}
+                        aria-current={page === "chat" && chatId === thread.id ? "true" : undefined}
+                        onClick={() => openChat(thread.id)}
+                      >
+                        {thread.starred && <span className="chat-sr-only">Starred: </span>}
+                        <span className="chat-thread-title">{thread.title}</span>
+                        {thread.starred && <Icon className="chat-thread-star" name="starFilled" size={13} />}
+                      </button>
+                      <ChatThreadActions thread={thread} onAction={handleThreadAction} />
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="sidebar-recents-status" role="status">{historyStatus === "loading" ? "Loading chats…" : historyStatus === "error" ? "Could not load chat history." : "No chats yet."}</p>
+              )}
+            </details>
+          </nav>
 
+          <div className="sidebar-bottom">
+            <div className="account-row">
+              <UserButton />
+              <span className="account-copy"><strong>{user?.fullName || user?.primaryEmailAddress?.emailAddress || "Your account"}</strong></span>
+              <button className="account-settings" type="button" aria-label="Account settings" title="Account settings" onClick={openSettings}><Icon name="settings" size={17} /></button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main className="workspace">
+        {error && <div className="inline-error" role="alert">{error}</div>}
+        {page === "chat" && <Chat
+          key={chatView}
+          messages={messages} streamingReply={streamingReply} canShare={Boolean(chatId)}
+          loading={sending || loadingChat || Boolean(researchRun && ["queued", "running"].includes(researchRun.status))}
+          onSend={sendQuestion} researchEnabled={researchEnabled} discoveryEnabled={features.discovery_enabled}
+          mode={chatMode} onModeChange={setChatMode}
+          researchRuns={researchRuns} researchStarting={sendingMode === "Research" && !researchRun}
+          researchExecuting={sending} quickAnswerLoading={sendingMode === "Quick answer"}
+          onResumeResearch={resumeResearch} onCancelResearch={cancelResearch}
+          publicationScoped={Boolean(usePublications && (publicationRun?.status === "awaiting_selection" || publicationRun?.papers.some((paper) => paper.selected)))}
+          publicationPanel={publicationRun && (publicationRun.papers.length > 0 || (publicationRun.status === "complete" && discoveryRuns.length > 1)) && <PublicationPanel key={publicationRun.id} run={publicationRun} history={discoveryRuns} selectedIds={publicationIds}
+            usingSelection={usePublications} onUseSelection={setUsePublications} onSelection={setPublicationIds}
+            onApprove={approvePapers} onRetry={retryPaper} onOpen={openDiscovery} importsEnabled={features.imports_enabled} importLimit={features.import_limit} researchEnabled={researchEnabled} busy={approving} />}
+          onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
+        />}
+        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)} />}
+      </main>
+      <ChatHistory dialogRef={historyRef} threads={recentThreads} status={historyStatus} chatId={chatId} onOpen={openChat} onAction={handleThreadAction} />
+      <ChatShareDialog dialogRef={shareRef} />
+      {threadAction && <ChatChangeDialog {...threadAction} onClose={() => setThreadAction(null)} onConfirm={confirmThreadAction} />}
     </div>
   );
 }
 
-const styles = {
-  nav: {
-    display: "flex",
-    justifyContent: "center",
-    position: "relative",
-    gap: "8px",
-    padding: "16px 24px",
-    borderBottom: "1px solid #1a1a1a",
-    background: "#0a0a0a",
-  },
-  navBtn: {
-    background: "none",
-    border: "none",
-    outline: "none",
-    color: "#555",
-    padding: "6px 16px",
-    fontSize: "14px",
-    cursor: "pointer",
-    fontFamily: "'DM Sans', sans-serif",
-  },
-  active: {
-    color: "#e8e8e8",
-    borderBottom: "1px solid #e8e8e8",
-    borderRadius: "0",
-  },
-};
+function ChatHistory({ dialogRef, threads, status, chatId, onOpen, onAction }) {
+  const [query, setQuery] = useState("");
+  const filter = query.trim().toLowerCase();
+  const matching = threads.filter((thread) => thread.title.toLowerCase().includes(filter));
+
+  return (
+    <dialog className="chat-history" ref={dialogRef} aria-label="Search" onClose={() => setQuery("")}>
+      <header className="chat-history-header">
+        <label className="chat-history-search">
+          <Icon name="search" size={18} />
+          <input type="search" aria-label="Search chat titles" placeholder="Search" value={query} onChange={(event) => setQuery(event.target.value)} autoFocus />
+        </label>
+        <button type="button" onClick={() => dialogRef.current.close()} aria-label="Close chat search"><Icon name="x" size={20} /></button>
+      </header>
+      <h2 className="chat-history-section-title" id="chat-history-results-title">{filter ? "Search results" : "Recents"}</h2>
+      <section className="chat-history-results" aria-labelledby="chat-history-results-title">
+        {matching.map((thread) => (
+          <div className="chat-list-row" key={thread.id}>
+            <button className="chat-history-thread" type="button" aria-current={chatId === thread.id ? "true" : undefined} onClick={() => {
+              dialogRef.current.close();
+              onOpen(thread.id);
+            }}>
+              <Icon className={thread.starred ? "chat-thread-star" : ""} name={thread.starred ? "starFilled" : "message"} />
+              <span className="chat-thread-title">{thread.starred && <span className="chat-sr-only">Starred: </span>}{thread.title}</span>
+              {thread.updated_at && <ChatHistoryDate timestamp={thread.updated_at} />}
+            </button>
+            <ChatThreadActions thread={thread} onAction={onAction} />
+          </div>
+        ))}
+        {matching.length === 0 && <p role="status">{status === "loading" ? "Loading chats…" : status === "error" ? "Could not load chat history." : filter ? "No matching chats." : "No chats yet."}</p>}
+      </section>
+    </dialog>
+  );
+}
+
+function ChatHistoryDate({ timestamp }) {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return null;
+  const daysAgo = localCalendarDay(new Date()) - localCalendarDay(date);
+  const fullDate = historyDate.format(date);
+  const label = daysAgo === 0 ? "Today" : daysAgo === 1 ? "Yesterday" : daysAgo > 1 && daysAgo < 7 ? `${daysAgo}d` : fullDate;
+
+  return <time dateTime={timestamp} title={fullDate}>{label}</time>;
+}

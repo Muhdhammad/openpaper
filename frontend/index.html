@@ -2,11 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PaperForge</title>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:ital,wght@0,200..800;1,200..800&display=swap" rel="stylesheet">
-    <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700&family=DM+Sans:wght@400;500&display=swap" rel="stylesheet">
+    <meta name="theme-color" content="#0d0e0f" />
+    <meta name="description" content="OpenPaper — grounded AI chat for research papers." />
+    <title>OpenPaper</title>
+    <script>
+      try {
+        const theme = localStorage.getItem("openpaper-theme") || "dark";
+        document.documentElement.classList.toggle("dark", theme === "dark");
+      } catch (_) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>
