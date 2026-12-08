@@ -1,0 +1,21 @@
+# Local settings and credentials are outside the build context
+.env
+.env.*
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+.git
+.gitignore
+.vercel/
+.vscode/
+.idea/
+
+# Locally installed dependencies and generated files
+node_modules/
+dist/
+dist-ssr/
+coverage/
+**/*.log

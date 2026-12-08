@@ -1,0 +1,58 @@
+# Python and tooling
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+/.aws/
+/.ssh/
+/.agents/
+/.codex/
+/.github/modernize/
+
+# Runtime data and model caches
+/data/
+/hf_cache/
+/src/hf_cache/
+/qdrant_storage/
+/research-papers*/
+/md-research-papers*/
+/retriever_eval_results/
+*.log
+
+# Local design and engineering archives
+/design/
+/design.md
+/assets/right-pane.jpg
+/docs/baseline*/
+/docs/validation/
+/docs/structure/
+/docs/phase*.md
+/docs/agentic-upgrade-plan.md
+/docs/cleanup-audit.md
+/docs/corvus-agentic-architecture.md
+/docs/flags.md
+/docs/inventory-processing.md
+/docs/refactor-plan.md
+/docs/report-processing.md
+/deploy/rename-notes.txt
+/notes.txt
+
+# Editor files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

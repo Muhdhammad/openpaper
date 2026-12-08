@@ -1,0 +1,14 @@
+# Dependencies, output, and logs
+node_modules/
+dist/
+dist-ssr/
+coverage/
+logs/
+*.log
+
+# Local and deployment settings
+.env
+.env.*
+!.env.example
+*.local
+.vercel/

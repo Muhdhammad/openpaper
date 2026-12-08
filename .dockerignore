@@ -1,0 +1,40 @@
+# Git metadata, credentials, and local tooling
+.git
+.gitignore
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+.aws/
+.ssh/
+.agents/
+.codex/
+.github/
+.vscode/
+.idea/
+
+# Dependencies and build output
+**/__pycache__
+**/*.py[cod]
+venv/
+.venv/
+dist/
+build/
+frontend/
+test/
+
+# Local data, documentation, and diagnostics
+data/
+hf_cache/
+src/hf_cache/
+qdrant_storage/
+research-papers*/
+md-research-papers*/
+retriever_eval_results/
+design/
+docs/
+assets/
+*.md
+**/*.log
