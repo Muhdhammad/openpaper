@@ -1,0 +1,126 @@
+# Standalone EC2 setup; do not merge with docker-compose.yml.
+# docker compose --env-file deploy/aws/.env -f docker-compose.aws.yml up -d --build
+name: openpaper-aws
+
+x-python-service: &python-service
+  build:
+    context: .
+    dockerfile: deploy/aws/Dockerfile
+  image: openpaper-aws:local
+  env_file:
+    - ${AWS_ENV_FILE:-./deploy/aws/.env}
+  environment:
+    # This database lives on EC2. Existing local Neon URLs are left untouched.
+    DATABASE_URL: postgresql+psycopg://openpaper:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/aws/.env}@postgres:5432/openpaper
+    CELERY_BROKER_URL: redis://redis:6379/0
+    UPLOAD_DIR: /app/data/uploads
+    PROCESSED_DIR: /app/data/processed
+    EMBEDDING_CACHE_FOLDER: /app/hf_cache
+    HF_HOME: /app/hf_cache/huggingface
+    FASTEMBED_CACHE_PATH: /app/hf_cache/fastembed
+    XDG_CACHE_HOME: /app/hf_cache/cache
+    TOKENIZERS_PARALLELISM: "false"
+  volumes:
+    - documents:/app/data
+    - model_cache:/app/hf_cache
+  init: true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: openpaper
+      POSTGRES_USER: openpaper
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/aws/.env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openpaper -d openpaper"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *python-service
+    command: ["python", "-m", "src.agent.checkpoints"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  rag:
+    <<: *python-service
+    ports:
+      - "127.0.0.1:8003:8003"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=5).read()"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    restart: unless-stopped
+
+  worker:
+    <<: *python-service
+    command: ["celery", "-A", "src.workers.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=1", "--prefetch-multiplier=1"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  dispatcher:
+    <<: *python-service
+    command: ["python", "-m", "src.workers.dispatcher"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Optional public HTTPS endpoint for testing, with no domain/DNS setup.
+  # Restarting this container changes its URL; update VITE_API_URL afterwards.
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    profiles: [test-https]
+    command: ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://rag:8003"]
+    depends_on:
+      rag:
+        condition: service_healthy
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  postgres_data:
+  redis_data:
+  documents:
+  model_cache:
