@@ -14,8 +14,10 @@ export default function PublicationPanel({
   const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
   const shownIds = new Set(run.selection_ids ?? run.papers.filter((paper) => paper.selected).map((paper) => paper.id));
-  const awaiting = ["awaiting_selection", "complete"].includes(run.status) && !shownIds.size;
+  const awaiting = ["awaiting_selection", "complete"].includes(run.status) && !shownIds.size &&
+    run.papers.some((paper) => !paper.from_library);
   const shown = run.papers.filter((paper) => shownIds.has(paper.id));
+  const library = run.papers.filter((paper) => paper.from_library);
   const hasApproved = shown.some((paper) => paper.selected);
 
   useEffect(() => {
@@ -55,7 +57,7 @@ export default function PublicationPanel({
 
   function card(paper, selection) {
     return <PaperCard key={paper.id} paper={paper} selection={selection} importsEnabled={importsEnabled}
-      busy={Boolean(pending) || confirming} onBookmark={() => paperAction(paper.id, () => onBookmark(paper))}
+      busy={Boolean(pending) || confirming} onBookmark={paper.from_library ? undefined : () => paperAction(paper.id, () => onBookmark(paper))}
       onRetry={() => paperAction(paper.id, () => onRetry(paper.import_id))} />;
   }
 
@@ -72,7 +74,9 @@ export default function PublicationPanel({
           onChange={(event) => onUseSelection(event.target.checked)} /> Use selection for questions</label>}
       </div>
       {error && !awaiting && <p className="discovery-inline-error" role="alert">{error}</p>}
-      {shown.length > 0 && <div className="paper-card-list">{shown.map((paper) => card(paper))}</div>}
+      {(library.length > 0 || shown.length > 0) && <div className="paper-card-list">
+        {[...library, ...shown.filter((paper) => !paper.from_library)].map((paper) => card(paper))}
+      </div>}
       <dialog className="paper-picker" ref={dialogRef} aria-labelledby={titleId} onClose={() => {
         onClose();
         triggerRef.current?.focus({ preventScroll: true });
@@ -91,7 +95,7 @@ export default function PublicationPanel({
               {run.discovery_gaps?.length > 0 && <ul>{run.discovery_gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul>}
             </details>}
             <div className="paper-card-list">
-              {run.papers.map((paper) => card(paper, {
+              {run.papers.map((paper) => card(paper, paper.from_library ? undefined : {
                 checked: awaiting ? draft.includes(paper.id) : shownIds.has(paper.id),
                 disabled: !awaiting || confirming || (!draft.includes(paper.id) && draft.length >= importLimit),
                 onChange: () => toggle(paper.id),
@@ -101,7 +105,7 @@ export default function PublicationPanel({
           <footer className="paper-picker-footer">
             {error && <p className="discovery-inline-error" role="alert">{error}</p>}
             <div>
-              <span>{awaiting ? `${draft.length} selected` : `${shown.length} shown in chat`}
+              <span>{awaiting ? `${draft.length} selected` : `${shown.length + library.length} shown in chat`}
                 {awaiting && importsEnabled && <small>Selected or bookmarked papers with a verified arXiv PDF are queued for ingestion.</small>}
               </span>
               {awaiting ? <button type="submit" className="primary-button" disabled={!draft.length || !researchEnabled || confirming || Boolean(pending)}>

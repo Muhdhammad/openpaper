@@ -1,6 +1,8 @@
 """Owned approval records, paper progress and selected-ready scope resolution."""
 
 from datetime import datetime, timedelta
+import re
+from urllib.parse import quote
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
@@ -8,7 +10,9 @@ from sqlalchemy import func, select
 from src.core.config import CONFIG
 from src.core.models import IngestionJob, Paper, PaperBookmark, PublicationCandidate, PublicationImport, ResearchRun, User, utc_now
 from src.discovery.arxiv import paper_urls
+from src.discovery.paper_search import _arxiv_base, paper_doi, within_years
 from src.processing.extraction import extraction_profile, ingestion_profile
+from src.retrieval.retriever import RetrievalError
 from src.workers.jobs import aware, paper_payload
 
 
@@ -37,8 +41,18 @@ def _import_progress(imported, job, paper):
 
 def _candidate_metadata(candidate):
     details = candidate.discovery_metadata or {}
-    links = paper_urls(candidate.arxiv_id) if candidate.arxiv_id else {
-        "abstract_url": f"https://www.semanticscholar.org/paper/{candidate.scholar_id}", "pdf_url": None}
+    doi = paper_doi(details.get("doi"))
+    openalex_id = details.get("openalex_id") or ""
+    if candidate.arxiv_id:
+        links = paper_urls(candidate.arxiv_id)
+    elif candidate.scholar_id:
+        links = {"abstract_url": f"https://www.semanticscholar.org/paper/{candidate.scholar_id}", "pdf_url": None}
+    elif doi:
+        links = {"abstract_url": f"https://doi.org/{quote(doi, safe='/')}", "pdf_url": None}
+    elif re.fullmatch(r"W\d+", openalex_id):
+        links = {"abstract_url": f"https://openalex.org/{openalex_id}", "pdf_url": None}
+    else:
+        links = {"abstract_url": None, "pdf_url": None}
     return {"arxiv_id": candidate.arxiv_id, "title": candidate.title,
         "abstract": candidate.abstract, "authors": candidate.authors,
         "first_submitted": candidate.published.isoformat() if candidate.published else None,
@@ -46,12 +60,19 @@ def _candidate_metadata(candidate):
         "year": details.get("year"), "venue": details.get("venue"), "doi": details.get("doi"),
         "origins": details.get("origins", ["arXiv"]),
         "citation_count": details.get("citations"), "citation_source": details.get("citation_source"),
-        "importable": bool(candidate.arxiv_id),
+        "importable": bool(candidate.arxiv_id and not details.get("library_document_id")),
         **links}
 
 
 def _bookmark_key(candidate):
-    return f"arxiv:{candidate.arxiv_id}" if candidate.arxiv_id else f"scholar:{candidate.scholar_id}"
+    details = candidate.discovery_metadata or {}
+    if candidate.arxiv_id:
+        return f"arxiv:{candidate.arxiv_id}"
+    if candidate.scholar_id:
+        return f"scholar:{candidate.scholar_id}"
+    if details.get("doi"):
+        return f"doi:{details['doi']}"
+    return f"openalex:{details.get('openalex_id') or candidate.id}"
 
 
 def _load_imports(db, owner_id, ids):
@@ -72,8 +93,20 @@ def candidate_payloads(db, owner_id, candidates):
     ids = {candidate.import_id for candidate in candidates if candidate.import_id}
     ids.update(bookmark.import_id for bookmark in by_key.values() if bookmark.import_id)
     loaded = _load_imports(db, owner_id, ids)
+    library_ids = {c.discovery_metadata["library_document_id"] for c in candidates
+                   if (c.discovery_metadata or {}).get("library_document_id")}
+    owned = {p.id: p for p in db.scalars(select(Paper).where(
+        Paper.owner_id == owner_id, Paper.collection == CONFIG.QDRANT_COLLECTION,
+        Paper.id.in_(library_ids), Paper.status == "ready",
+    ))} if library_ids else {}
     results = []
     for candidate, key in zip(candidates, keys):
+        library_id = (candidate.discovery_metadata or {}).get("library_document_id")
+        if library_id:
+            if library_id in owned:
+                results.append({**_candidate_metadata(candidate), **paper_payload(owned[library_id]),
+                    "id": candidate.id, "document_id": library_id, "from_library": True, "origins": ["Library"]})
+            continue
         bookmark = by_key.get(key)
         import_id = candidate.import_id or (bookmark.import_id if bookmark else None)
         results.append({
@@ -85,13 +118,17 @@ def candidate_payloads(db, owner_id, candidates):
 
 
 def store_candidates(db, run_id, papers):
-    """Merge rediscoveries by verified version or Semantic Scholar paper ID."""
+    """Reuse candidate IDs across refinement, including Library and DOI matches."""
     records = []
     for item in papers:
         arxiv_id, scholar_id = item.get("arxiv_id"), item.get("scholar_id")
         scoped = select(PublicationCandidate).where(PublicationCandidate.run_id == run_id)
         record = db.scalar(scoped.where(PublicationCandidate.arxiv_id == arxiv_id)) if arxiv_id else None
         scholar = db.scalar(scoped.where(PublicationCandidate.scholar_id == scholar_id)) if scholar_id else None
+        for field in ("library_document_id", "doi", "openalex_id"):
+            if record is None and item.get(field):
+                record = db.scalar(scoped.where(PublicationCandidate.discovery_metadata[field].as_string() == item[field])
+                                   .order_by(PublicationCandidate.id).limit(1))
         if record is not None and scholar is not None and record != scholar:
             # A later lookup can connect two previously independent discovery hits.
             # Merge before review/approval, preserving the verified version's card ID.
@@ -106,7 +143,8 @@ def store_candidates(db, run_id, papers):
         elif record is None:
             record = scholar
         if record is None:
-            record = PublicationCandidate(run_id=run_id, title=item["title"], abstract=item["abstract"], authors=item["authors"])
+            record = PublicationCandidate(run_id=run_id, title=item["title"], abstract=item.get("abstract", ""),
+                                          authors=item.get("authors", []))
             db.add(record)
         if arxiv_id and not record.arxiv_id:
             record.arxiv_id = arxiv_id
@@ -119,8 +157,15 @@ def store_candidates(db, run_id, papers):
             details["year"] = item["year"]
         if item.get("venue"):
             details["venue"] = item["venue"]
-        if item.get("doi"):
-            details["doi"] = item["doi"]
+        for field in ("doi", "openalex_id", "library_document_id"):
+            if item.get(field):
+                details[field] = item[field]
+        if item.get("library_document_id"):
+            record.title = item["title"]
+        if not record.abstract and item.get("abstract"):
+            record.abstract = item["abstract"]
+        if not record.authors and item.get("authors"):
+            record.authors = item["authors"]
         if item.get("citations") is not None and (details.get("citation_source") != "Semantic Scholar" or item.get("citation_source") == "Semantic Scholar"):
             details.update(citations=item["citations"], citation_source=item.get("citation_source"))
         details["origins"] = list(dict.fromkeys(details.get("origins", []) + item.get("origins", ["arXiv"])))
@@ -129,6 +174,77 @@ def store_candidates(db, run_id, papers):
         if record not in records:
             records.append(record)
     return records
+
+
+def _search_words(text):
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def library_discovery(db, owner_id, keywords, filters, external, retriever=None):
+    """Find ready owned papers and replace external copies with their Library card."""
+    documents = db.scalars(select(Paper).where(Paper.owner_id == owner_id,
+        Paper.collection == CONFIG.QDRANT_COLLECTION, Paper.status == "ready")).all()
+    if not documents:
+        return external
+    cards = {card["document_id"]: card for card in library_cards(db, owner_id)["papers"] if card.get("document_id")}
+    low, high = filters.get("start_year"), filters.get("end_year")
+    ready_by_index = {paper.index_document_id: paper.id for paper in documents}
+    passages = {}
+    if retriever is not None:
+        try:
+            points, _ = retriever.search(query=keywords[0], top_k=20, use_hybrid_search=True,
+                                         document_ids=list(ready_by_index))
+            for point in points:
+                payload = point.payload or {}
+                document_id = ready_by_index.get(payload.get("document_id"))
+                if document_id:
+                    passages.setdefault(document_id, (payload.get("text") or "")[:1600])
+        except RetrievalError:
+            # Metadata matching still works when the vector service is unavailable.
+            pass
+
+    stopwords = {"a", "an", "and", "for", "from", "in", "of", "on", "or", "the", "to", "with", "paper", "papers"}
+    terms = set().union(*(_search_words(keyword) for keyword in keywords)) - stopwords
+    ranked = []
+    replaced = set()
+    for document in documents:
+        card = cards[document.id]
+        title = card.get("title") or re.sub(r"\.pdf$", "", card["file_name"], flags=re.I)
+        title_words = _search_words(title)
+        title_key = re.sub(r"[^\w]", "", title.casefold())
+        abstract = card.get("abstract") or (card.get("indexed_stats") or {}).get("summary") or ""
+        base = _arxiv_base(card.get("arxiv_id")) or _arxiv_base(title)
+        doi = paper_doi(card.get("doi"))
+        matches = [
+            (index, row) for index, row in enumerate(external) if (
+                base and base == _arxiv_base(row.get("arxiv_id"))
+                or doi and doi == paper_doi(row.get("doi"))
+                or len(title_key) >= 12 and title_key == re.sub(r"[^\w]", "", row["title"].casefold())
+            )
+        ]
+        match = matches[0][1] if matches else {}
+        year = card.get("year") or match.get("year")
+        first_submitted = card.get("first_submitted") or match.get("published") or ""
+        if type(year) is not int and first_submitted[:4].isdigit():
+            year = int(first_submitted[:4])
+        if not within_years(year, low, high):
+            continue
+        score = 2 * len(terms & title_words) + len(terms & _search_words(abstract))
+        if not (matches or score or document.id in passages):
+            continue
+        ranked.append((bool(matches), score, document.id, [index for index, _ in matches], {
+            **match, "title": match["title"] if _arxiv_base(title) and match else title,
+            "abstract": abstract or match.get("abstract") or passages.get(document.id, ""),
+            "authors": card.get("authors") or match.get("authors", []), "year": year,
+            "origins": ["Library"], "library_document_id": document.id,
+        }))
+    local = []
+    for _, _, _, indices, item in sorted(ranked, key=lambda row: row[:3], reverse=True)[:CONFIG.ARXIV_SEARCH_LIMIT]:
+        if any(index in replaced for index in indices):
+            continue
+        replaced.update(indices)
+        local.append(item)
+    return local + [row for index, row in enumerate(external) if index not in replaced]
 
 
 def _reserve_imports(db, owner_id, candidates):
@@ -192,7 +308,8 @@ def approve_candidates(db, run, selected_ids, *, include_metadata=False):
         raise HTTPException(422, "Automatic import requires a verified arXiv PDF for each selected paper")
     # Serialize quota checks and duplicate versions across simultaneous approvals.
     db.scalar(select(User).where(User.id == run.owner_id).with_for_update())
-    eligible = [candidate for candidate in candidates if candidate.arxiv_id] if CONFIG.ARXIV_IMPORT_ENABLED else []
+    eligible = [candidate for candidate in candidates if candidate.arxiv_id
+                and not (candidate.discovery_metadata or {}).get("library_document_id")] if CONFIG.ARXIV_IMPORT_ENABLED else []
     imports = _reserve_imports(db, run.owner_id, eligible)
     for candidate in eligible:
         candidate.import_id = imports[candidate.id].id
@@ -205,6 +322,8 @@ def approve_candidates(db, run, selected_ids, *, include_metadata=False):
 def bookmark_candidate(db, run, candidate):
     """Save an owned result and queue any verified PDF independently of the chat."""
     owner_id = run.owner_id
+    if (candidate.discovery_metadata or {}).get("library_document_id"):
+        raise HTTPException(422, "Bookmark this paper from your Library")
     db.scalar(select(User).where(User.id == owner_id).with_for_update())
     key = _bookmark_key(candidate)
     bookmark = db.scalar(select(PaperBookmark).where(PaperBookmark.owner_id == owner_id, PaperBookmark.source_key == key))

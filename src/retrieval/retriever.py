@@ -109,13 +109,13 @@ class Retriever:
 
         if reranking and results and (CONFIG.JINA_API or "").strip():
             try:
-                results = self.rerank_with_jina(query=query, results=results, top_n=3)
+                results = self.rerank_with_jina(query=query, results=results)
             except Exception as exc:
                 logger.warning("Jina reranking failed (%s). Using Qdrant rankings.", type(exc).__name__)
 
         return results, time.perf_counter() - started
 
-    def rerank_with_jina(self, query: str, results: list, top_n: int = 3) -> list:
+    def rerank_with_jina(self, query: str, results: list, top_n: int = 5) -> list:
         """Validate Jina's ranking before adding scores to the returned points."""
         if not results:
             raise ValueError("No retrieved documents found")

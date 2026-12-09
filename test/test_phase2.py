@@ -30,7 +30,7 @@ class ChatStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_delta_is_delivered_before_generation_completes(self):
         finish = Event()
 
-        def work(on_delta):
+        def work(on_delta, _on_sources):
             on_delta("First words")
             if not finish.wait(timeout=5):
                 raise RuntimeError("The first chunk was buffered")
@@ -256,18 +256,23 @@ class Phase2Tests(unittest.TestCase):
         body = {"query": "Question", "chat_id": chat_id, "request_id": str(uuid4()), "document_ids": [paper.id]}
         headers = {**self.headers(), "Accept": CHAT_STREAM_TYPE}
 
-        def answer(on_delta, **options):
+        def answer(on_delta, on_sources, **options):
+            result = self.answer(**options)
+            result["sources"][0].update(citation_id=1, snippet="A sentence from the authorized passage.")
+            on_sources(result["sources"])
             on_delta("Grounded ")
             on_delta("answer")
-            return self.answer(**options)
+            return result
 
         self.rag.generate_response.side_effect = answer
         response = self.client.post("/query", headers=headers, json=body)
         self.assertEqual(response.headers["content-type"], CHAT_STREAM_TYPE)
-        first, second, complete = map(json.loads, response.text.splitlines())
+        sources, first, second, complete = map(json.loads, response.text.splitlines())
+        self.assertEqual(sources, {"type": "sources", "sources": complete["result"]["sources"]})
         self.assertEqual([first["text"], second["text"]], ["Grounded ", "answer"])
         self.assertEqual(complete["type"], "complete")
         self.assertEqual(complete["result"]["sources"][0]["document_id"], paper.id)
+        self.assertEqual(complete["result"]["sources"][0]["citation_id"], 1)
 
         saved = self.client.get(f"/chats/{chat_id}", headers=self.headers()).json()["messages"]
         self.assertEqual(saved[-1]["text"], complete["result"]["answer"])

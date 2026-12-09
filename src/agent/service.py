@@ -24,7 +24,7 @@ from src.workers.jobs import aware
 from src.core.models import Chat, Message, Paper, PublicationCandidate, ResearchRun, ResearchToolCall, new_id, utc_now
 from src.discovery.arxiv import ArxivClient, year_filters
 from src.discovery.paper_search import PaperDiscovery, DiscoveryResult
-from src.discovery.publications import approved_scope, approve_candidates, candidate_payloads, store_candidates, disclose_scope
+from src.discovery.publications import approved_scope, approve_candidates, candidate_payloads, library_discovery, store_candidates, disclose_scope
 from src.workers.acquisition import publish_import
 
 logger = logging.getLogger(__name__)
@@ -248,7 +248,7 @@ class ResearchService(PublicationWorkflow):
                 raise StopResearch("Research action limit reached")
             current.tool_calls += 1
             current.message = {"inspect_library": "Inspecting selected paper metadata",
-                               "search_papers": "Searching for papers and following citations",
+                               "search_papers": "Searching the Library and scholarly sources",
                                "search_arxiv": "Searching arXiv"}.get(call["name"], "Reading selected papers")
             record = ResearchToolCall(run_id=run.id, call_id=call["id"], name=call["name"], arguments=call["arguments"])
             db.add(record)
@@ -276,9 +276,14 @@ class ResearchService(PublicationWorkflow):
                         if self.source is None:
                             transport.close()
                     with self.factory.begin() as db:
-                        rows = store_candidates(db, run.id, found.papers)
+                        candidates = library_discovery(
+                            db, owner_id, arguments.keywords, run.flow_state["filters"], found.papers,
+                            getattr(self.rag, "retriever", None),
+                        ) if multi else found.papers
+                        rows = store_candidates(db, run.id, candidates)
                         output = {"papers": [{"id": c.id, "arxiv_id": c.arxiv_id, "title": c.title, "abstract": c.abstract[:1600],
-                            "first_submitted": c.published.isoformat() if c.published else None, **(c.discovery_metadata or {})} for c in rows],
+                            "first_submitted": c.published.isoformat() if c.published else None,
+                            **{key: value for key, value in (c.discovery_metadata or {}).items() if key != "library_document_id"}} for c in rows],
                             "filters": run.flow_state["filters"], "source_gaps": found.gaps}
                 elif call["name"] == "inspect_library":
                     matches = sorted((p for p in papers if arguments.title_contains.casefold() in p.file_name.casefold()), key=lambda p: p.created_at, reverse=True)

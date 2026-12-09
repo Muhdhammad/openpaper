@@ -30,14 +30,14 @@ class EvidenceUnionTests(unittest.TestCase):
         result = rag.generate_response("Question", document_ids=["first", "second"], include_evidence=True)
 
         rag.llm.invoke.assert_called_once_with(
-            "No previous conversation\n[Source: a.pdf | Chunk: 0]\n[Context: Equation (1)]"
-            "\n\n --- \n\n[Source: b.pdf | Chunk: 1]\n[Context: None]\nQuestion: Question"
+            "No previous conversation\n[Source: a.pdf | Chunk: 0 | Citation: [[cite:1]]]\n[Context: Equation (1)]"
+            "\n\n --- \n\n[Source: b.pdf | Chunk: 1 | Citation: [[cite:2]]]\n[Context: None]\nQuestion: Question"
         )
         self.assertEqual(result["sources"], [
             {"paper": "a.pdf", "document_id": "first", "chunk_index": 0, "page_start": 2,
-             "page_end": 3, "section": "Methods", "element_type": "formula"},
+             "page_end": 3, "section": "Methods", "element_type": "formula", "citation_id": 1, "snippet": "Equation (1)"},
             {"paper": "b.pdf", "document_id": "second", "chunk_index": 1, "page_start": None,
-             "page_end": None, "section": None, "element_type": "text"},
+             "page_end": None, "section": None, "element_type": "text", "citation_id": 2, "snippet": ""},
         ])
         self.assertEqual(result["evidence"], [
             {"source": result["sources"][0], "text": "Equation (1)"},
@@ -57,12 +57,13 @@ class EvidenceUnionTests(unittest.TestCase):
             AIMessageChunk(content=[{"type": "text", "text": "Grounded "}]),
             AIMessageChunk(content="answer"),
         ])
-        deltas = []
+        events = []
 
         result = rag.generate_response("Follow-up", document_ids=["first"],
-            chat_history=[{"role": "user", "content": "Earlier question"}], on_delta=deltas.append)
+            chat_history=[{"role": "user", "content": "Earlier question"}],
+            on_sources=lambda sources: events.append(("sources", sources)), on_delta=lambda text: events.append(("delta", text)))
 
-        self.assertEqual(deltas, ["Grounded ", "answer"])
+        self.assertEqual(events, [("sources", result["sources"]), ("delta", "Grounded "), ("delta", "answer")])
         self.assertEqual(result["answer"], "Grounded answer")
         self.assertEqual(result["sources"][0]["document_id"], "first")
         self.assertEqual(rag.generate_context.call_args.kwargs["query"], "Standalone question")
@@ -79,6 +80,7 @@ class EvidenceUnionTests(unittest.TestCase):
         old = {"source": {"document_id": "first", "paper": "a.pdf", "chunk_index": 0}, "text": "Original first-paper evidence"}
         answer = rag.refine_response("Compare A and B", "B experimental results", [old], ["second"], chat_history=[{"role": "user", "content": "Compare methods"}])
         self.assertEqual([s["document_id"] for s in answer["sources"]], ["first", "second"])
+        self.assertEqual([s["citation_id"] for s in answer["sources"]], [1, 2])
         self.assertEqual(rag.llm.invoke.call_count, 1)
         kwargs = rag.retriever.search.call_args.kwargs
         self.assertTrue(kwargs["use_hybrid_search"] and kwargs["reranking"])

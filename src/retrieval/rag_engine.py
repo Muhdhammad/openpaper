@@ -20,8 +20,14 @@ def _source_from_payload(payload: dict) -> dict:
     }
 
 
-def _format_passage(paper, chunk_index, text) -> str:
-    return f"[Source: {paper} | Chunk: {chunk_index}]\n[Context: {text}]"
+def _format_passage(source, text, citation_id) -> str:
+    return f"[Source: {source.get('paper')} | Chunk: {source.get('chunk_index')} | Citation: [[cite:{citation_id}]]]\n[Context: {text}]"
+
+
+def _citation_source(source, text, citation_id) -> dict:
+    excerpt = " ".join((text or "").split())
+    snippet = excerpt if len(excerpt) <= 280 else excerpt[:279].rstrip() + "…"
+    return {**source, "citation_id": citation_id, "snippet": snippet}
 
 
 class RAG:
@@ -105,17 +111,19 @@ class RAG:
     - Use only the information from the context and chat history above
     - If the question is conversational, answer from chat history directly without needing context
     - Be specific: cite numbers, percentages, method names, or results when relevant
+    - Place the matching [[cite:N]] marker immediately after each claim supported by a passage. Use only markers printed in the Paper Context for this answer. For several passages, write their markers consecutively. Never copy markers from chat history or place markers inside math or code.
     - Use technical language appropriately for a research audience
-    - Do not rephrase unless necessary; prefer wording from the context.
+    - Explain findings in your own words while preserving technical terms, numbers, and units.
 
     2. IF INFORMATION IS MISSING:
     - Say which detail the available sources do not establish.
     - Do NOT speculate or use external knowledge
 
     3. FORMAT:
-    - Keep answers concise (2-4 sentences for simple questions, more for complex ones)
-    - Use bullet points for lists or multiple components
-    - Format mathematical expressions in LaTeX. Use $...$ for inline math and $$ on separate lines for display math. Keep LaTeX commands inside those delimiters.
+    - For a simple question, answer in a short paragraph. For a complex question, give the main finding first, then use short, descriptive Markdown headings (###) for the relevant sections.
+    - Use bullets for distinct findings and numbered lists for ordered steps. Leave a blank line before and after a heading, list, code block, or equation block.
+    - Use bold sparingly for labels or important findings. In comparisons, keep the same metrics, units, and order for each paper.
+    - Use $...$ for inline LaTeX and place $$ on its own line before and after a standalone equation. Define symbols if the source provides their meaning. Keep LaTeX commands inside math delimiters.
 
     Answer:"""
 
@@ -135,8 +143,8 @@ class RAG:
         )
 
         formatted_contexts = "\n\n --- \n\n".join(
-            _format_passage(point.payload.get("file_name"), point.payload.get("chunk_index"), point.payload.get("text"))
-            for point in results
+            _format_passage(_source_from_payload(point.payload), point.payload.get("text"), index)
+            for index, point in enumerate(results, start=1)
         )
         return formatted_contexts, results
 
@@ -154,7 +162,7 @@ class RAG:
             raise RuntimeError("The answer model returned no usable text")
         return answer
 
-    def generate_response(self, query: str, top_k: Optional[int] = None, paper_filter: Optional[str] = None, chat_history: Optional[list] = None, document_ids: Optional[list[str]] = None, include_evidence: bool = False, *, on_delta: Callable[[str], None] | None = None):
+    def generate_response(self, query: str, top_k: Optional[int] = None, paper_filter: Optional[str] = None, chat_history: Optional[list] = None, document_ids: Optional[list[str]] = None, include_evidence: bool = False, *, on_delta: Callable[[str], None] | None = None, on_sources: Callable[[list[dict]], None] | None = None):
         """Answer within server-authorized scope using the existing prompt/model path."""
         try:
             if document_ids == []:
@@ -177,9 +185,13 @@ class RAG:
                 }
 
             prompt = self.prompt_template_str.format(context=contexts, query=query, chat_history=history)
+            sources = [_citation_source(_source_from_payload(point.payload), point.payload.get("text"), index)
+                       for index, point in enumerate(results, start=1)]
+            if on_sources is not None:
+                on_sources(sources)
             answer = {
                 "answer": self._generate_answer(prompt, on_delta),
-                "sources": [_source_from_payload(point.payload) for point in results],
+                "sources": sources,
             }
             if include_evidence:
                 answer["evidence"] = [{"source": source, "text": point.payload.get("text", "")} for source, point in zip(answer["sources"], results)]
@@ -214,10 +226,10 @@ class RAG:
                 seen.add(key)
         if previous_answer is not None and seen == previous_keys:
             return {"answer": previous_answer, "sources": [item["source"] for item in evidence], "evidence": evidence}
-        contexts = "\n\n --- \n\n".join(
-            _format_passage(item["source"].get("paper"), item["source"].get("chunk_index"), item["text"])
-            for item in evidence
-        )
+        evidence = [{**item, "source": _citation_source(item["source"], item["text"], index)}
+                    for index, item in enumerate(evidence, start=1)]
+        contexts = "\n\n --- \n\n".join(_format_passage(item["source"], item["text"], item["source"]["citation_id"])
+                                           for item in evidence)
         history = "\n".join(f"{item['role']}: {item['content']}" for item in (chat_history or [])) or "No previous conversation"
         if not evidence:
             return {"answer": "No relevant information found in the database.", "sources": [], "evidence": []}

@@ -51,7 +51,9 @@ export default function PaperCard({ paper, selection, onBookmark, onRetry, onDel
             <button className="paper-retry" type="button" disabled={busy} onClick={onRetry}>Retry import</button>}
         </div>
         <div className="paper-card-actions">
-          {paper.abstract_url && <a href={paper.abstract_url} target="_blank" rel="noreferrer"
+          {paper.from_library && <a href={`?view=library&paper=${encodeURIComponent(paper.document_id)}`}
+            target="_blank" rel="noreferrer" aria-label={`Open ${title} in Library`} title="Open in Library"><Icon name="external" /></a>}
+          {!paper.from_library && paper.abstract_url && <a href={paper.abstract_url} target="_blank" rel="noreferrer"
             aria-label={`View source for ${title}`} title="View source"><Icon name="external" /></a>}
           {onBookmark && <button type="button" onClick={onBookmark} disabled={busy}
             aria-pressed={Boolean(paper.bookmark_id)} aria-label={`${bookmarkLabel}: ${title}`} title={bookmarkLabel}>

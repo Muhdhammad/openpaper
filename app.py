@@ -55,9 +55,12 @@ def chat_stream(work):
         def on_delta(text):
             publish({"type": "delta", "stage": "answer", "text": text})
 
+        def on_sources(sources):
+            publish({"type": "sources", "sources": sources})
+
         def run():
             try:
-                result = work(on_delta)
+                result = work(on_delta, on_sources)
                 publish({"type": "complete", "result": result})
             except HTTPException as exc:
                 publish({"type": "error", "message": exc.detail})
@@ -71,7 +74,7 @@ def chat_stream(work):
             while True:
                 event = await pending.get()
                 yield json.dumps(jsonable_encoder(event)) + "\n"
-                if event["type"] != "delta":
+                if event["type"] in {"complete", "error"}:
                     return
         finally:
             connected = False
@@ -424,7 +427,7 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
         db.commit()
         return {"message": "Chat deleted"}
 
-    def answer_query(payload, request, owner_id, db, on_delta=None):
+    def answer_query(payload, request, owner_id, db, on_delta=None, on_sources=None):
         """Use trusted ready scope and saved history with the existing answer service."""
         if not payload.query.strip():
             raise HTTPException(422, "Question cannot be blank")
@@ -433,13 +436,19 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
         chat_id, history, cached = reserve_turn(db, owner_id, str(payload.chat_id) if payload.chat_id else None, str(payload.request_id), payload.query)
         if cached:
             return cached
+
+        def public_sources(sources):
+            return [{**source, "document_id": index_to_public.get(source.get("document_id"))} for source in sources]
+
         try:
             options = {"on_delta": on_delta} if on_delta is not None else {}
+            if on_sources is not None:
+                options["on_sources"] = lambda sources: on_sources(public_sources(sources))
             result = request.app.state.services["rag"].generate_response(
                 query=payload.query, top_k=payload.top_k,
                 document_ids=list(index_to_public), chat_history=history, **options,
             )
-            result["sources"] = [{**source, "document_id": index_to_public.get(source.get("document_id"))} for source in result["sources"]]
+            result["sources"] = public_sources(result["sources"])
             if scope_report is not None:
                 result = disclose_scope(result, scope_report)
             finish_turn(db, owner_id, chat_id, str(payload.request_id), result)
@@ -459,9 +468,9 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
 
     @application.post("/query")
     def query(payload: QueryRequest, request: Request, identity: Identity):
-        def answer(on_delta=None):
+        def answer(on_delta=None, on_sources=None):
             with request.app.state.session_factory() as db:
-                return answer_query(payload, request, identity.user_id, db, on_delta)
+                return answer_query(payload, request, identity.user_id, db, on_delta, on_sources)
 
         if CHAT_STREAM_TYPE in request.headers.get("accept", ""):
             return chat_stream(answer)

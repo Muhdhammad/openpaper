@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from datetime import timedelta
 import json
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import unittest
 from uuid import uuid4
@@ -35,6 +36,7 @@ class PublicationFlowTests(unittest.TestCase):
         fixtures.Phase3Tests.setUp(self)
         self.stack.enter_context(patch.multiple(CONFIG, ARXIV_DISCOVERY_ENABLED=True, ARXIV_IMPORT_ENABLED=True, EVIDENCE_REFINEMENT_ENABLED=False))
         self.source, self.import_publisher = Mock(), Mock()
+        self.rag.retriever = None
         self.source.search.return_value = [metadata(), metadata("2402.02345v2", "Planning with AI agents")]
         self.source.download.side_effect = self.download
         self.controller.decide.return_value = fixtures.decision("search_papers", {"keywords": ["AI agents"]})
@@ -95,6 +97,35 @@ class PublicationFlowTests(unittest.TestCase):
         with self.factory() as db:
             self.assertIsNone(db.get(Chat, run["chat_id"]).pending_request_id)
         self.rag.generate_response.assert_not_called()
+
+    def test_owned_discovery_uses_library_copy_and_keeps_external_doi_results(self):
+        own = self.ready_paper(name="AI agents in research.pdf")
+        foreign = self.ready_paper("user_bob", name="Planning with AI agents.pdf")
+        self.rag.retriever = Mock()
+        self.rag.retriever.search.return_value = ([
+            SimpleNamespace(payload={"document_id": foreign.index_document_id, "text": "Foreign passage"}),
+            SimpleNamespace(payload={"document_id": own.index_document_id, "text": "Owned passage"}),
+        ], 0)
+        self.source.search.return_value = [metadata(), {
+            "doi": "10.1234/external", "title": "External research", "year": 2024, "origins": ["Crossref"],
+        }]
+        run = self.discovery()
+        library, external = run["papers"]
+        self.assertTrue(library["from_library"])
+        self.assertEqual((library["document_id"], library["origins"], library["importable"]), (own.id, ["Library"], False))
+        self.assertEqual(external["abstract_url"], "https://doi.org/10.1234/external")
+        self.assertEqual(self.rag.retriever.search.call_args.kwargs["document_ids"], [own.index_document_id])
+        self.import_publisher.assert_not_called()
+        self.assertEqual(self.client.get(f"/paper-library/{own.id}", headers=self.headers()).status_code, 200)
+
+    def test_library_only_search_completes_without_approval(self):
+        own = self.ready_paper(name="AI agents in research.pdf")
+        self.source.search.return_value = [metadata()]
+        run = self.discovery()
+        self.assertEqual(run["status"], "complete")
+        self.assertEqual([p["document_id"] for p in run["papers"]], [own.id])
+        self.assertEqual(run["selection_ids"], [])
+        self.import_publisher.assert_not_called()
 
     def test_approval_after_restart_is_owned_and_replay_safe(self):
         run = self.discovery()

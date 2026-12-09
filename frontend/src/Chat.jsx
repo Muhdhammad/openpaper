@@ -1,13 +1,15 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import binoculars from "./assets/binoculars.svg";
 import AttachPapersDialog from "./AttachPapersDialog";
+import { PaperCitation } from "./components/assistant-ui/InlineCitation";
 import { StreamingMarkdownTail } from "./components/assistant-ui/StreamingText";
 import { formatAnswerMarkdown } from "./answerMarkdown";
 import Icon, { OpenPaperMark } from "./Icons";
+import { hidePendingCitation, markInlineCitations } from "./inlineCitations";
 import LandingHeading from "./LandingHeading";
 import { pendingPaperStatuses } from "./paperStatus";
 import ResearchActivity from "./ResearchActivity";
@@ -38,7 +40,7 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
   const messagesEndRef = useRef(null);
   const scrollRef = useRef(null);
   const followActivity = useRef(true);
-  const liveReply = streamingReply && !messages.some((message) =>
+  const liveReply = streamingReply?.text && !messages.some((message) =>
     message.role === "assistant" && message.request_id === streamingReply.request_id) ? streamingReply : null;
 
   useEffect(() => {
@@ -170,7 +172,7 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
               {orphanedRuns.map((run) => <ResearchActivity key={run.id} run={run} {...activityProps} />)}
               {researchStarting && <ResearchActivity {...activityProps} />}
               {liveReply && <ChatMessage message={liveReply} streaming />}
-              {quickAnswerLoading && !streamingReply && <div className="message assistant" role="status"><span className="chat-sr-only">Preparing answer</span><div className="ai-thinking-lines" aria-hidden="true"><span /><span /><span /></div></div>}
+              {quickAnswerLoading && !liveReply && <div className="message assistant" role="status"><span className="chat-sr-only">Preparing answer</span><div className="ai-thinking-lines" aria-hidden="true"><span /><span /><span /></div></div>}
               <div ref={messagesEndRef} />
             </div>
           </div>
@@ -200,6 +202,20 @@ function ChatMessage({ message, streaming = false }) {
   const copyTimer = useRef(null);
   const user = message.role === "user";
   const markdown = user ? message.text : formatAnswerMarkdown(message.text);
+  const citationSources = useMemo(() => user ? [] : (message.sources ?? []).filter((source) => (
+    Number.isInteger(source.citation_id) && source.citation_id > 0
+  )), [user, message.sources]);
+  const components = useMemo(() => ({
+    "openpaper-streaming-text": StreamingMarkdownTail,
+    "openpaper-inline-citation": ({ node }) => {
+      const source = citationSources.find((item) => item.citation_id === Number(node.properties["data-source"]));
+      return source && <PaperCitation source={source} />;
+    },
+  }), [citationSources]);
+  const plugins = [rehypeKatex];
+  if (citationSources.length) plugins.push([markInlineCitations, { sources: citationSources }]);
+  if (streaming) plugins.push(markStreamingTail);
+  const renderedMarkdown = streaming && citationSources.length ? hidePendingCitation(markdown) : markdown;
   const date = message.created_at ? new Date(message.created_at) : null;
   const timestamp = date && !Number.isNaN(date.getTime()) &&
     <time className="message-time" dateTime={date.toISOString()} title={messageDate.format(date)}>{messageClock.format(date)}</time>;
@@ -221,10 +237,9 @@ function ChatMessage({ message, streaming = false }) {
     <article className={`message ${message.role} ${message.error ? "message-error" : ""}`}
       aria-label={user ? "Your message" : "OpenPaper response"} tabIndex={user && timestamp ? 0 : undefined}>
       <div className="message-body">
-        <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]}
-          rehypePlugins={streaming ? [rehypeKatex, markStreamingTail] : [rehypeKatex]}
-          components={streaming ? { "openpaper-streaming-text": StreamingMarkdownTail } : undefined}>{markdown}</ReactMarkdown></div>
-        {message.sources?.length > 0 && (
+        <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={plugins}
+          components={components}>{renderedMarkdown}</ReactMarkdown></div>
+        {!streaming && message.sources?.length > 0 && (
           <div className="message-sources">
             <span className="source-heading">Sources</span>
             <div className="source-list">

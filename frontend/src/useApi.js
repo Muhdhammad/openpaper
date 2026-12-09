@@ -22,7 +22,7 @@ async function readChatStream(response, onDelta) {
         const event = JSON.parse(line);
         if (event.type === "complete") return event.result;
         if (event.type === "error") throw new Error(event.message);
-        if (event.type === "delta") onDelta(event);
+        if (event.type === "delta" || event.type === "sources") onDelta(event);
       }
     }
   } finally {

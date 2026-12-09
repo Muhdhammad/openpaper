@@ -6,7 +6,7 @@ from unittest.mock import patch
 import requests
 
 from src.core.config import CONFIG
-from src.discovery.paper_search import ARXIV_DOI, GRAPH, OPENALEX_WORKS, PaperDiscovery
+from src.discovery.paper_search import ARXIV_DOI, CROSSREF_WORKS, GRAPH, OPENALEX_WORKS, PaperDiscovery
 
 
 def paper(letter, year=2024, arxiv=None):
@@ -22,6 +22,7 @@ class DiscoveryTransportTests(unittest.TestCase):
         self.fetch = self.enterContext(patch.object(self.client, "_json"))
         self.enterContext(patch("src.discovery.paper_search.sleep"))
         self.resolve = self.enterContext(patch.object(self.client.arxiv, "resolve_versions"))
+        self.fallback = self.enterContext(patch.object(self.client.arxiv, "search", return_value=[]))
         self.enterContext(patch.object(CONFIG, "TAVILY_API_KEY", "fixture"))
 
     def test_merges_web_search_and_both_citation_directions(self):
@@ -40,6 +41,10 @@ class DiscoveryTransportTests(unittest.TestCase):
                 return {"data": [{"citingPaper": web}, {"citingPaper": paper("c")}]}
             if url == GRAPH + "/" + seed["paperId"] + "/references":
                 return {"data": [{"citedPaper": paper("d", 2000)}, {"citedPaper": paper("e")}]}
+            if url == OPENALEX_WORKS:
+                return {"results": []}
+            if url == CROSSREF_WORKS:
+                return {"message": {"items": []}}
             self.fail(url)
         self.fetch.side_effect = response
         self.resolve.return_value = [{"arxiv_id": "2401.12345v3", "published": "2024-01-01", "updated": "2024-02-01"}]
@@ -51,13 +56,14 @@ class DiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(rows["a" * 40]["arxiv_id"], "2401.12345v3")
         self.assertEqual(rows["a" * 40]["citations"], 11)
         self.assertEqual(rows["a" * 40]["citation_source"], "Semantic Scholar")
-        self.assertNotIn(OPENALEX_WORKS, [call.args[1] for call in self.fetch.call_args_list])
+        self.assertFalse(any("doi:" in call.kwargs.get("params", {}).get("filter", "") for call in self.fetch.call_args_list))
         self.assertNotIn("arxiv_id", rows["b" * 40])
         self.resolve.assert_called_once_with(["2401.12345"])
 
     def test_named_seed_can_predate_results_and_expand_backwards_only(self):
         self.enterContext(patch.object(CONFIG, "TAVILY_API_KEY", None))
-        self.fetch.side_effect = [{"data": []}, {"data": [paper("b", 2010)]}, {"data": [{"citedPaper": paper("c", 2008)}]}]
+        self.fetch.side_effect = [{"data": []}, {"results": []}, {"message": {"items": []}},
+                                  {"data": [paper("b", 2010)]}, {"data": [{"citedPaper": paper("c", 2008)}]}]
         result = self.client.search(["academic planning"], {"start_year": 2007, "end_year": 2009},
                                     directions=["references"], seed_title="Named study")
         self.assertEqual(result.papers[0]["scholar_id"], "c" * 40)
@@ -69,8 +75,12 @@ class DiscoveryTransportTests(unittest.TestCase):
             if url.startswith(GRAPH):
                 raise requests.HTTPError("rate limited")
             if url == OPENALEX_WORKS:
+                if "search" in kwargs["params"]:
+                    return {"results": []}
                 self.assertEqual(kwargs["params"]["filter"], "doi:" + ARXIV_DOI + "2401.12345")
                 return {"results": [{"doi": ARXIV_DOI + "2401.12345", "cited_by_count": 12}]}
+            if url == CROSSREF_WORKS:
+                return {"message": {"items": []}}
             return {"results": [{"url": "https://arxiv.org/abs/2401.12345", "title": "Paper A"}]}
         self.fetch.side_effect = response
         self.resolve.return_value = [{"arxiv_id": "2401.12345v1", "published": "2024-01-01"}]
@@ -82,11 +92,13 @@ class DiscoveryTransportTests(unittest.TestCase):
 
     def test_arxiv_fallback_matches_journal_copy_and_preserves_known_zero(self):
         self.enterContext(patch.object(CONFIG, "TAVILY_API_KEY", None))
-        self.enterContext(patch.object(self.client.arxiv, "search", return_value=[
+        self.fallback.return_value = [
             {"arxiv_id": "2401.12345v3"}, {"arxiv_id": "2402.02345v1"}, {"arxiv_id": "2403.03456v2"},
-        ]))
+        ]
         self.fetch.side_effect = [
             {"data": []},
+            {"results": []},
+            {"message": {"items": []}},
             {"results": [
                 {"doi": "https://doi.org/10.1234/journal.article", "cited_by_count": 19,
                  "locations": [{"landing_page_url": "http://arxiv.org/abs/2401.12345"}]},
@@ -96,4 +108,30 @@ class DiscoveryTransportTests(unittest.TestCase):
         ]
         result = self.client.search(["AI agents"], {})
         self.assertEqual([item.get("citations") for item in result.papers], [19, 0, None])
-        self.assertEqual(self.fetch.call_count, 2)
+        self.assertEqual(self.fetch.call_count, 4)
+
+    def test_scholar_openalex_and_crossref_share_one_doi_and_keep_provider_metadata(self):
+        seed = paper("a")
+        seed["externalIds"]["DOI"] = "10.1234/Shared"
+        with patch.multiple(CONFIG, TAVILY_API_KEY=None, SEMANTIC_SCHOLAR_API_KEY=" scholar-fixture ",
+                            OPENALEX_API_KEY="alex-fixture", CROSSREF_MAILTO="fixture@example.org"):
+            self.fetch.side_effect = [
+                {"data": [seed]},
+                {"results": [{"id": "https://openalex.org/W42", "doi": "https://doi.org/10.1234/shared",
+                              "display_name": "Shared", "publication_year": 2024, "cited_by_count": 100}]},
+                {"message": {"items": [
+                    {"DOI": "10.1234/shared", "title": ["Shared"], "published": {"date-parts": [[2024]]},
+                     "container-title": ["Journal"], "is-referenced-by-count": 20},
+                    {"DOI": "10.1234/unique", "title": ["Another paper"], "published": {"date-parts": [[2024]]}},
+                ]}},
+            ]
+            rows = self.client.search(["search query"], {"start_year": 2024, "end_year": 2025}, directions=[]).papers
+        shared, crossref = rows
+        self.assertEqual(shared["origins"], ["Semantic Scholar", "OpenAlex", "Crossref"])
+        self.assertEqual((shared["venue"], shared["citation_source"], shared["citations"]), ("Journal", "Semantic Scholar", 11))
+        self.assertEqual((crossref["doi"], crossref["origins"]), ("10.1234/unique", ["Crossref"]))
+        scholar_request, openalex_request, crossref_request = [call.kwargs for call in self.fetch.call_args_list]
+        self.assertEqual(scholar_request["headers"]["x-api-key"], "scholar-fixture")
+        self.assertEqual(openalex_request["params"]["api_key"], "alex-fixture")
+        self.assertEqual(crossref_request["params"]["mailto"], "fixture@example.org")
+        self.assertEqual(crossref_request["params"]["filter"], "from-pub-date:2024-01-01,until-pub-date:2025-12-31")

@@ -285,13 +285,16 @@ export default function App() {
     }
   }
 
-  function receiveReply(version, requestId, { text }) {
+  function receiveReply(version, requestId, { text = "", sources }) {
     if (version !== selectionVersion.current) return;
-    setStreamingReply((reply) => ({
-      role: "assistant",
-      request_id: requestId,
-      text: reply?.request_id === requestId ? reply.text + text : text,
-    }));
+    setStreamingReply((reply) => {
+      const previous = reply?.request_id === requestId ? reply : null;
+      return {
+        role: "assistant", request_id: requestId,
+        text: (previous?.text ?? "") + text,
+        sources: sources ?? previous?.sources ?? [],
+      };
+    });
   }
 
   async function showSavedMessages(saved, version, finishedResearch) {
@@ -303,7 +306,7 @@ export default function App() {
       const chunkSize = Math.max(5, Math.ceil(characters.length / 80));
       for (let start = 0; start + chunkSize < characters.length && !document.hidden; start += chunkSize) {
         if (version !== selectionVersion.current) return;
-        receiveReply(version, answer.request_id, { text: characters.slice(start, start + chunkSize).join("") });
+        receiveReply(version, answer.request_id, { text: characters.slice(start, start + chunkSize).join(""), sources: answer.sources });
         await new Promise((resolve) => setTimeout(resolve, 32));
       }
     }

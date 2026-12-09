@@ -1,6 +1,7 @@
 """Research-only paper discovery and citation metadata."""
 
 from dataclasses import dataclass, field
+from html import unescape
 from itertools import zip_longest
 import re
 from time import monotonic, sleep
@@ -15,10 +16,12 @@ from src.discovery.arxiv import ArxivClient, ArxivError
 
 GRAPH = "https://api.semanticscholar.org/graph/v1/paper"
 OPENALEX_WORKS = "https://api.openalex.org/works"
+CROSSREF_WORKS = "https://api.crossref.org/works"
 ARXIV_DOI = "https://doi.org/10.48550/arxiv."
 FIELDS = "paperId,title,abstract,authors,year,externalIds,citationCount,venue"
 SCHOLAR_ID = re.compile(r"[a-f0-9]{40}", re.I)
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z][\w.-]*/\d{7})(?:v[1-9]\d*)?", re.I)
+DOI = re.compile(r"10\.\d{4,9}/\S{1,200}", re.I)
 
 
 @dataclass
@@ -35,7 +38,7 @@ class DiscoveryResult:
             return rows
         except requests.HTTPError as exc:
             status = getattr(exc.response, "status_code", None)
-            reason = "was rate limited" if status == 429 else "was unavailable"
+            reason = {401: "rejected its credentials", 403: "denied access", 429: "was rate limited"}.get(status, "was unavailable")
             self.gaps.append(f"{label} {reason} for this search.")
         except (requests.RequestException, ArxivError, RedisError, XMLSyntaxError, ValueError, KeyError, TypeError):
             self.gaps.append(f"{label} was unavailable for this search.")
@@ -46,6 +49,20 @@ def _arxiv_base(identifier):
     if isinstance(identifier, str) and ARXIV_ID.fullmatch(identifier):
         return re.sub(r"v\d+$", "", identifier, flags=re.I)
     return None
+
+
+def paper_doi(value):
+    if isinstance(value, str):
+        value = value.strip().lower().removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+        if DOI.fullmatch(value):
+            return value
+    return None
+
+
+def within_years(year, low, high):
+    return not (low or high) or (
+        type(year) is int and (not low or year >= low) and (not high or year <= high)
+    )
 
 
 def _web_ids(url):
@@ -102,7 +119,8 @@ class PaperDiscovery:
         if delay > 0:
             sleep(delay)
         self.last_graph_request = monotonic()
-        headers = {"x-api-key": CONFIG.SEMANTIC_SCHOLAR_API_KEY} if CONFIG.SEMANTIC_SCHOLAR_API_KEY else {}
+        key = (CONFIG.SEMANTIC_SCHOLAR_API_KEY or "").strip()
+        headers = {"x-api-key": key} if key else {}
         query = {"fields": FIELDS, **(params or {})}
         if ids is not None:
             return self._json("POST", GRAPH + path, params=query, headers=headers, json={"ids": ids})
@@ -114,6 +132,71 @@ class PaperDiscovery:
             json={"query": query[:400], "max_results": 6, "search_depth": "basic",
                   "include_answer": False, "include_raw_content": False})
         return data["results"]
+
+    def _openalex(self, **params):
+        if CONFIG.OPENALEX_API_KEY:
+            params["api_key"] = CONFIG.OPENALEX_API_KEY.strip()
+        return self._json("GET", OPENALEX_WORKS, params=params)["results"]
+
+    def _openalex_search(self, query, low, high, limit):
+        dates = [value for value in (
+            f"from_publication_date:{low}-01-01" if low else None,
+            f"to_publication_date:{high}-12-31" if high else None,
+        ) if value]
+        params = {"filter": ",".join(dates)} if dates else {}
+        works = self._openalex(search=query, per_page=limit, **params)
+        papers = []
+        for work in works:
+            location = work.get("primary_location") or {}
+            doi = paper_doi(work.get("doi"))
+            arxiv = _arxiv_base(doi.removeprefix("10.48550/arxiv.")) if doi and doi.startswith("10.48550/arxiv.") else None
+            for copy in [location, *(work.get("locations") or [])]:
+                try:
+                    _, base = _web_ids(copy.get("landing_page_url") or "")
+                except ValueError:
+                    continue
+                if base:
+                    arxiv = base
+                    break
+            words = sorted((index, word) for word, indices in (work.get("abstract_inverted_index") or {}).items()
+                           for index in indices)
+            openalex_id = (work.get("id") or "").removeprefix("https://openalex.org/")
+            papers.append({
+                "source": "OpenAlex", "openalex_id": openalex_id if re.fullmatch(r"W\d+", openalex_id) else None,
+                "title": work.get("display_name"), "year": work.get("publication_year"),
+                "abstract": " ".join(word for _, word in words), "citationCount": work.get("cited_by_count"),
+                "authors": [{"name": (a.get("author") or {}).get("display_name")} for a in (work.get("authorships") or [])],
+                "externalIds": {"DOI": doi, "ArXiv": arxiv},
+                "venue": (location.get("source") or {}).get("display_name"),
+            })
+        return papers
+
+    def _crossref_search(self, query, low, high, limit):
+        params = {"query.bibliographic": query, "rows": limit}
+        dates = [value for value in (
+            f"from-pub-date:{low}-01-01" if low else None,
+            f"until-pub-date:{high}-12-31" if high else None,
+        ) if value]
+        if dates:
+            params["filter"] = ",".join(dates)
+        if CONFIG.CROSSREF_MAILTO:
+            params["mailto"] = CONFIG.CROSSREF_MAILTO.strip()
+        works = self._json("GET", CROSSREF_WORKS, params=params)["message"]["items"]
+        papers = []
+        for work in works:
+            dates = (work.get("published") or work.get("issued") or {}).get("date-parts") or [[]]
+            doi = paper_doi(work.get("DOI"))
+            papers.append({
+                "source": "Crossref", "title": next(iter(work.get("title") or []), None),
+                "year": next(iter(dates[0]), None), "citationCount": work.get("is-referenced-by-count"),
+                "abstract": unescape(re.sub(r"<[^>]+>", " ", (work.get("abstract") or "")[:16000])).strip(),
+                "authors": [{"name": " ".join(filter(None, (a.get("given"), a.get("family")))) or a.get("name")}
+                            for a in (work.get("author") or [])],
+                "externalIds": {"DOI": doi, "ArXiv": doi.removeprefix("10.48550/arxiv.")
+                                if doi and doi.startswith("10.48550/arxiv.") else None},
+                "venue": next(iter(work.get("container-title") or []), None) or work.get("publisher"),
+            })
+        return papers
 
     def _web_candidates(self, keywords, result):
         web_arxiv, web_ids, titles = [], [], []
@@ -165,43 +248,61 @@ class PaperDiscovery:
     @staticmethod
     def _merge(groups, low, high, limit):
         # Interleave sources so a full page of keyword hits cannot crowd out citations.
-        by_scholar = {}
+        by_key = {}
+        merged = []
         for batch in zip_longest(*(rows for _, rows in groups)):
             for (label, _), paper in zip(groups, batch):
                 if not isinstance(paper, dict) or not paper.get("title"):
                     continue
                 sid, year = paper.get("paperId"), paper.get("year")
-                if not isinstance(sid, str) or not SCHOLAR_ID.fullmatch(sid):
+                sid = sid.lower() if isinstance(sid, str) and SCHOLAR_ID.fullmatch(sid) else None
+                external_ids = paper.get("externalIds") or {}
+                doi = paper_doi(external_ids.get("DOI"))
+                base = _arxiv_base(external_ids.get("ArXiv"))
+                openalex_id = paper.get("openalex_id")
+                keys = [(kind, value.lower()) for kind, value in (
+                    ("scholar", sid), ("doi", doi), ("arxiv", base), ("openalex", openalex_id),
+                ) if value]
+                if not keys or not within_years(year, low, high):
                     continue
-                if (low or high) and (not isinstance(year, int) or low and year < low or high and year > high):
-                    continue
-                if sid not in by_scholar:
-                    by_scholar[sid] = {"scholar_id": sid, "title": paper["title"][:1000],
-                        "abstract": (paper.get("abstract") or "")[:8000],
-                        "authors": [a["name"][:200] for a in (paper.get("authors") or [])[:100] if a.get("name")],
-                        "arxiv_base": _arxiv_base((paper.get("externalIds") or {}).get("ArXiv")),
-                        "year": year, "origins": []}
-                venue = paper.get("venue")
-                if isinstance(venue, str) and venue.strip() and not by_scholar[sid].get("venue"):
-                    by_scholar[sid]["venue"] = venue.strip()[:500]
-                doi = (paper.get("externalIds") or {}).get("DOI")
-                if isinstance(doi, str) and re.fullmatch(r"10\.\d{4,9}/\S{1,200}", doi):
-                    by_scholar[sid].setdefault("doi", doi)
+                matches = sorted({by_key[key] for key in keys if key in by_key})
+                if not matches:
+                    matches = [len(merged)]
+                    merged.append({"title": paper["title"][:1000], "origins": []})
+                index, *duplicates = matches
+                row = merged[index]
+                for duplicate in duplicates:
+                    previous = merged[duplicate]
+                    for key, value in previous.items():
+                        if key != "origins" and row.get(key) is None:
+                            row[key] = value
+                    row["origins"].extend(previous["origins"])
+                    merged[duplicate] = None
+                    by_key = {key: index if value == duplicate else value for key, value in by_key.items()}
+                by_key.update(dict.fromkeys(keys, index))
+                for key, value in {
+                    "scholar_id": sid, "openalex_id": openalex_id, "doi": doi, "arxiv_base": base,
+                    "year": year, "venue": (paper.get("venue") or "").strip()[:500],
+                    "abstract": (paper.get("abstract") or "")[:8000],
+                    "authors": [a["name"][:200] for a in (paper.get("authors") or [])[:100] if a.get("name")],
+                }.items():
+                    if value and not row.get(key):
+                        row[key] = value
                 count = paper.get("citationCount")
-                if by_scholar[sid].get("citations") is None and type(count) is int and count >= 0:
-                    by_scholar[sid].update(citations=count, citation_source="Semantic Scholar")
-                if label not in by_scholar[sid]["origins"]:
-                    by_scholar[sid]["origins"].append(label)
+                source = paper.get("source", "Semantic Scholar")
+                if type(count) is int and count >= 0 and (row.get("citations") is None or source == "Semantic Scholar"):
+                    row.update(citations=count, citation_source=source)
+                row["origins"] = list(dict.fromkeys([*row["origins"], label]))
 
-        return list(by_scholar.values())[:2 * limit]
+        return [row for row in merged if row is not None][:2 * limit]
 
     def _attach_versions(self, papers, web_arxiv, low, high, result):
-        bases = list(dict.fromkeys([*web_arxiv, *(p["arxiv_base"] for p in papers if p["arxiv_base"])]))
+        bases = list(dict.fromkeys([*web_arxiv, *(p["arxiv_base"] for p in papers if p.get("arxiv_base"))]))
         versions = result.collect("arXiv version lookup", lambda: self.arxiv.resolve_versions(bases)) if bases else []
         verified = {_arxiv_base(p["arxiv_id"]): p for p in versions}
         represented = set()
         for paper in papers:
-            base = paper.pop("arxiv_base")
+            base = paper.pop("arxiv_base", None)
             if base and base in verified:
                 paper.update({k: verified[base][k] for k in ("arxiv_id", "published", "updated")})
                 represented.add(base)
@@ -223,9 +324,9 @@ class PaperDiscovery:
         if not pending:
             return
         dois = "|".join(ARXIV_DOI + base for base in pending)
-        matches = result.collect("OpenAlex citation lookup", lambda: self._json("GET", OPENALEX_WORKS, params={
-            "filter": "doi:" + dois, "select": "doi,cited_by_count,locations", "per_page": len(pending),
-        })["results"])
+        matches = result.collect("OpenAlex citation lookup", lambda: self._openalex(
+            filter="doi:" + dois, select="doi,cited_by_count,locations", per_page=len(pending),
+        ))
         for work in matches:
             if not isinstance(work, dict):
                 continue
@@ -258,10 +359,21 @@ class PaperDiscovery:
             params["year"] = f"{low or ''}-{high or ''}"
         seeds = result.collect("Semantic Scholar search", lambda: self._graph("/search", params=params)["data"])
         web_papers, web_arxiv = self._web_candidates(keywords, result)
-        groups = [("Semantic Scholar", seeds), ("Tavily", web_papers)]
+        openalex = result.collect("OpenAlex search", lambda: self._openalex_search(keywords[0], low, high, limit))
+        crossref = result.collect("Crossref search", lambda: self._crossref_search(keywords[0], low, high, limit))
+        groups = [("Semantic Scholar", seeds), ("OpenAlex", openalex), ("Crossref", crossref), ("Tavily", web_papers)]
         groups.extend(self._citation_groups([*seeds, *web_papers], seed_title, directions, limit, result))
         self._attach_versions(self._merge(groups, low, high, limit), web_arxiv, low, high, result)
-        if not result.papers:
-            result.papers = result.collect("arXiv search", lambda: self.arxiv.search(keywords, filters))
+        if not any(paper.get("arxiv_id") for paper in result.papers):
+            preprints = result.collect("arXiv search", lambda: self.arxiv.search(keywords, filters))
+            by_doi = {p["doi"]: p for p in result.papers if p.get("doi")}
+            for preprint in preprints:
+                base = _arxiv_base(preprint.get("arxiv_id"))
+                metadata = by_doi.get(f"10.48550/arxiv.{base}".lower())
+                if metadata is None:
+                    result.papers.append(preprint)
+                else:
+                    metadata.update({key: preprint[key] for key in ("arxiv_id", "published", "updated")})
+                    metadata["origins"].append("arXiv")
         self._fill_arxiv_citations(result)
         return result

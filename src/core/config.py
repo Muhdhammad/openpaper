@@ -96,6 +96,8 @@ class Settings(BaseSettings):
     EVIDENCE_REFINEMENT_ENABLED: bool = True
     SEMANTIC_SCHOLAR_API_KEY: Optional[str] = None
     TAVILY_API_KEY: Optional[str] = None
+    OPENALEX_API_KEY: Optional[str] = None
+    CROSSREF_MAILTO: Optional[str] = None
     ARXIV_USER_AGENT: str = "OpenPaper/0.4 (research assistant; development)"
     ARXIV_SEARCH_LIMIT: int = Field(default=10, ge=1, le=20)
     ARXIV_IMPORT_LIMIT: int = Field(default=20, ge=1, le=20)

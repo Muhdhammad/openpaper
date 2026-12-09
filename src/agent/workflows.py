@@ -75,7 +75,7 @@ class PublicationWorkflow:
         candidates = result.get("papers", [])
         if run.model_calls >= run.model_limit and not self.saved_step(run_id, f"check:discovery:{number}"):
             return {"refine_discovery": False, "discovery_gaps": ["Discovery review budget exhausted; only previously checked results are shown"]}
-        prompt = json.dumps({"task": "Evaluate the supplied paper metadata against the original request. Rank relevant_ids from strongest to weakest topic match, using only IDs from results. For impact requests consider citation counts when available. If coverage is inadequate propose revised search phrases for one additional search. Preserve date restrictions. Never claim exhaustive coverage.",
+        prompt = json.dumps({"task": "Evaluate the supplied paper metadata and any Library excerpts against the original request. Rank relevant_ids from strongest to weakest topic match, using only IDs from results. Prefer an existing Library copy when equally relevant. For impact requests consider citation counts when available. If coverage is inadequate propose revised search phrases for one additional search. Preserve date restrictions. Never claim exhaustive coverage.",
             "original_request": run.question, "year_filters": run.flow_state["filters"], "results": candidates}, ensure_ascii=False)
         check = self.cached_step(owner_id, run_id, f"check:discovery:{number}", "assess_discovery",
             lambda: self.controller.assess(prompt, DiscoveryAssessment, run.model, timeout=self.remaining(run)))
@@ -121,7 +121,10 @@ class PublicationWorkflow:
             if gaps:
                 answer += " Search limits: " + " ".join(gaps)
             return {"result": {"answer": answer, "sources": [], "discovery_gaps": gaps}}
-        interrupt({"kind": "paper_selection", "message": "Choose which papers to show in chat", "candidate_ids": [paper.id for paper in papers]})
+        external = [paper.id for paper in papers if not (paper.discovery_metadata or {}).get("library_document_id")]
+        if not external:
+            return {"result": {"answer": "Relevant papers are available in your Library.", "sources": []}}
+        interrupt({"kind": "paper_selection", "message": "Choose which papers to show in chat", "candidate_ids": external})
         with self.factory() as db:
             run = self.lookup(db, owner_id, run_id)
             if not run.flow_state.get("approved_ids"):

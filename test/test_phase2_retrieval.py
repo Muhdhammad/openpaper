@@ -67,7 +67,7 @@ class ScopedRetrievalTests(unittest.TestCase):
         ):
             result, _ = self.retriever.search(query, reranking=True, **options)
         request = post.call_args.kwargs
-        self.assertEqual(request["json"]["top_n"], 3)
+        self.assertEqual(request["json"]["top_n"], 5)
         self.assertEqual(request["json"]["documents"], ["allowed", "allowed"])
         self.assertEqual(request["timeout"], 3)
         self.assertIn("Jina reranking failed (Timeout)", logs.output[0])
