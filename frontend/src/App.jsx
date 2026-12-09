@@ -3,6 +3,7 @@ import { UserButton, useClerk, useUser } from "@clerk/react";
 import useApi from "./useApi";
 import Chat from "./Chat";
 import KnowledgeBase from "./KnowledgeBase";
+import LibraryPaperPage from "./LibraryPaperPage";
 import Icon, { OpenPaperMark } from "./Icons";
 import PublicationPanel from "./PublicationPanel";
 import { pendingPaperStatuses } from "./paperStatus";
@@ -12,8 +13,20 @@ import "./Workspace.css";
 const historyDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 const millisecondsPerDay = 86_400_000;
 
-function workspacePage() {
-  return new URLSearchParams(window.location.search).get("view") === "library" ? "kb" : "chat";
+function workspaceLocation() {
+  const query = new URLSearchParams(window.location.search);
+  if (query.get("view") !== "library") return { page: "chat" };
+  const paperId = query.get("paper");
+  return paperId ? { page: "paper", paperId } : { page: "kb" };
+}
+
+function workspaceUrl(page, paperId) {
+  const url = new URL(window.location.href);
+  if (page === "chat") url.searchParams.delete("view");
+  else url.searchParams.set("view", "library");
+  if (page === "paper") url.searchParams.set("paper", paperId);
+  else url.searchParams.delete("paper");
+  return url;
 }
 
 function localCalendarDay(date) {
@@ -32,6 +45,7 @@ export default function App() {
   const [historyStatus, setHistoryStatus] = useState("loading");
   const [chatId, setChatId] = useState(null);
   const [chatView, setChatView] = useState(0);
+  const [initialPaper, setInitialPaper] = useState(null);
   const [messages, setMessages] = useState([]);
   const [streamingReply, setStreamingReply] = useState(null);
   const [sendingMode, setSendingMode] = useState(null);
@@ -50,7 +64,7 @@ export default function App() {
   const [reviewId, setReviewId] = useState(null);
   const selectionVersion = useRef(0);
   const paperVersion = useRef(0);
-  const [page, setPage] = useState(workspacePage);
+  const [{ page, paperId }, setLocation] = useState(workspaceLocation);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const historyRef = useRef(null);
@@ -161,21 +175,17 @@ export default function App() {
 
   useEffect(() => {
     function restorePage() {
-      setPage(workspacePage());
+      setLocation(workspaceLocation());
       setMobileSidebarOpen(false);
     }
     window.addEventListener("popstate", restorePage);
     return () => window.removeEventListener("popstate", restorePage);
   }, []);
 
-  function navigate(destination) {
-    if (destination !== workspacePage()) {
-      const url = new URL(window.location.href);
-      if (destination === "kb") url.searchParams.set("view", "library");
-      else url.searchParams.delete("view");
-      window.history.pushState(null, "", url);
-    }
-    setPage(destination);
+  function navigate(destination, id) {
+    const url = workspaceUrl(destination, id);
+    if (url.href !== window.location.href) window.history.pushState(null, "", url);
+    setLocation(workspaceLocation());
     setMobileSidebarOpen(false);
   }
 
@@ -195,6 +205,7 @@ export default function App() {
   }
 
   function newChat() {
+    setInitialPaper(null);
     selectionVersion.current += 1;
     setChatView((view) => view + 1);
     setChatId(null);
@@ -214,6 +225,7 @@ export default function App() {
 
   /** Restore canonical saved messages; ignore stale responses after a thread switch. */
   async function openChat(id) {
+    setInitialPaper(null);
     const version = ++selectionVersion.current;
     setChatView((view) => view + 1);
     setChatId(id);
@@ -298,7 +310,7 @@ export default function App() {
         setChatId(targetId);
       }
       const body = { query: question, chat_id: targetId, request_id: requestId, document_ids: findPapers ? null : documentIds, workflow: findPapers ? "discover" : "auto" };
-      if (!findPapers && usePublications && publicationRun?.papers.some((paper) => paper.selected)) {
+      if (!findPapers && documentIds == null && usePublications && publicationRun?.papers.some((paper) => paper.selected)) {
         body.publication_run_id = publicationRun.id;
         body.document_ids = null;
         body.workflow = "library";
@@ -410,6 +422,14 @@ export default function App() {
     })));
   }
 
+  function rememberLibraryBookmark(paper, bookmarkId) {
+    if (!paper.arxiv_id) return;
+    paperVersion.current += 1;
+    setResearchRuns((current) => current.map((run) => ({
+      ...run, papers: run.papers.map((candidate) => candidate.arxiv_id === paper.arxiv_id ? { ...candidate, bookmark_id: bookmarkId } : candidate),
+    })));
+  }
+
   async function retryPaper(run, id) {
     const version = selectionVersion.current;
     await api(`/publication-imports/${id}/retry`, { method: "POST" });
@@ -480,7 +500,7 @@ export default function App() {
             <button className="sidebar-nav-item search-star-trigger" type="button" aria-label="Search" title="Search" aria-haspopup="dialog" onClick={openHistory}>
               <span>Search</span>
             </button>
-            <button className={`sidebar-nav-item ${page === "kb" ? "active" : ""}`} aria-label="Library" title="Library" onClick={() => navigate("kb")} aria-current={page === "kb" ? "page" : undefined}>
+            <button className={`sidebar-nav-item ${page !== "chat" ? "active" : ""}`} aria-label="Library" title="Library" onClick={() => navigate("kb")} aria-current={page !== "chat" ? "page" : undefined}>
               <Icon name="layers" />
               <span>Library</span>
             </button>
@@ -528,6 +548,7 @@ export default function App() {
         {error && <div className="inline-error" role="alert">{error}</div>}
         {page === "chat" && <Chat
           key={chatView}
+          initialPaper={initialPaper}
           messages={messages} streamingReply={streamingReply} canShare={Boolean(chatId)}
           loading={sending || loadingChat || Boolean(researchRun && ["queued", "running"].includes(researchRun.status))}
           onSend={sendQuestion} researchEnabled={researchEnabled} discoveryEnabled={features.discovery_enabled}
@@ -546,7 +567,13 @@ export default function App() {
               importLimit={features.import_limit} researchEnabled={researchEnabled} />}
           onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
         />}
-        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)} onUnbookmark={clearBookmark} />}
+        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)} onBookmark={rememberLibraryBookmark} onUnbookmark={clearBookmark}
+          paperUrl={(id) => workspaceUrl("paper", id).href} onViewPaper={(id) => navigate("paper", id)} />}
+        {page === "paper" && <LibraryPaperPage key={paperId} paperId={paperId} onBack={() => navigate("kb")}
+          onChat={(paper, title) => {
+            newChat();
+            setInitialPaper({ id: paper.document_id, file_name: title });
+          }} />}
       </main>
       <ChatHistory dialogRef={historyRef} threads={recentThreads} status={historyStatus} chatId={chatId} onOpen={openChat} onAction={handleThreadAction} />
       <ChatShareDialog dialogRef={shareRef} />

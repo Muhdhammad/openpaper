@@ -145,6 +145,26 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(response.headers["cache-control"], "private, no-store")
         self.assertEqual(self.client.get(references_url, headers=self.headers()).json(), {"references": None})
 
+    def test_library_detail_and_bookmarks_are_owned_and_removing_save_keeps_pdf(self):
+        paper_id = self.upload().json()["document_id"]
+        detail_url = f"/paper-library/{paper_id}"
+        bookmark_url = f"{detail_url}/bookmark"
+        headers = self.headers()
+        foreign = self.headers("user_bob")
+        self.assertEqual(self.client.get(detail_url, headers=foreign).status_code, 404)
+        self.assertEqual(self.client.put(bookmark_url, headers=foreign).status_code, 404)
+        self.assertEqual(self.client.get(detail_url, headers=headers).json()["document_id"], paper_id)
+        bookmark_id = self.client.put(bookmark_url, headers=headers).json()["id"]
+        self.assertEqual(self.client.put(bookmark_url, headers=headers).json()["id"], bookmark_id)
+        library = self.client.get("/paper-library", headers=headers).json()
+        self.assertEqual(library["papers"][0]["bookmark_id"], bookmark_id)
+        self.assertEqual(len(library["saved"]), 1)
+        self.assertEqual(library["saved"][0]["document_id"], paper_id)
+        self.assertEqual(self.client.get(f"/paper-library/{bookmark_id}", headers=headers).json()["document_id"], paper_id)
+        self.assertEqual(self.client.delete(f"/paper-library/bookmarks/{bookmark_id}", headers=headers).status_code, 200)
+        self.assertEqual(self.client.get("/paper-library", headers=headers).json()["saved"], [])
+        self.assertEqual(self.client.get(f"/documents/{paper_id}/pdf", headers=headers).status_code, 200)
+
     def test_duplicate_upload_reuses_job_and_removes_unused_staged_file(self):
         first, second = self.upload().json(), self.upload().json()
         self.assertEqual(first["job_id"], second["job_id"])

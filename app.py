@@ -27,10 +27,10 @@ from src.providers.llm import agent_configured
 from src.conversations import chat_payload, finish_turn, messages_payload, owned_chat, reserve_turn
 from src.core.database import session_factory as default_session_factory
 from src.workers.jobs import ACTIVE, aware, ensure_user, job_payload, paper_payload, publish_job, reserve_upload
-from src.core.models import Chat, IngestionJob, Message, Paper, utc_now
+from src.core.models import Chat, IngestionJob, Message, Paper, User, utc_now
 from src.agent.service import ResearchService, owned_run, run_payload
 from src.core.models import PaperBookmark, ResearchRun, PublicationImport, PublicationCandidate
-from src.discovery.publications import approved_scope, bookmark_candidate, disclose_scope, library_cards
+from src.discovery.publications import approved_scope, bookmark_candidate, bookmark_library_paper, disclose_scope, library_cards, owned_library_card
 from src.discovery.paper_search import PaperDiscovery
 from src.workers.acquisition import publish_import
 
@@ -223,12 +223,27 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
     def paper_library(identity: Identity, db: Db):
         return library_cards(db, identity.user_id)
 
+    @application.get("/paper-library/{paper_id}")
+    def library_paper(paper_id: UUID, identity: Identity, db: Db):
+        paper = owned_library_card(db, identity.user_id, str(paper_id))
+        if paper["status"] == "ready" and paper.get("document_id") and not paper.get("indexed_stats", {}).get("summary"):
+            result = db.scalar(select(IngestionJob.result).join(Paper, Paper.id == IngestionJob.document_id).where(
+                IngestionJob.document_id == paper["document_id"], IngestionJob.owner_id == identity.user_id,
+                IngestionJob.index_document_id == Paper.index_document_id, IngestionJob.status == "complete",
+            ).order_by(IngestionJob.created_at.desc()).limit(1))
+            if result and result.get("summary"):
+                paper["indexed_stats"] = {**paper.get("indexed_stats", {}), "summary": result["summary"]}
+        return paper
+
+    @application.put("/paper-library/{paper_id}/bookmark")
+    def save_library_paper(paper_id: UUID, identity: Identity, db: Db):
+        bookmark_id = bookmark_library_paper(db, identity.user_id, str(paper_id))
+        db.commit()
+        return {"id": bookmark_id}
+
     @application.get("/paper-library/{paper_id}/references")
     def paper_references(paper_id: UUID, identity: Identity, db: Db):
-        library = library_cards(db, identity.user_id)
-        paper = next((row for rows in library.values() for row in rows if row["id"] == str(paper_id)), None)
-        if paper is None:
-            raise HTTPException(404, "Paper not found")
+        paper = owned_library_card(db, identity.user_id, str(paper_id))
         discovery = PaperDiscovery()
         try:
             return {"references": discovery.references_for(paper.get("arxiv_id"), paper.get("abstract_url"))}
@@ -336,6 +351,7 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
     @application.delete("/documents/{document_id}")
     def delete_document(document_id: UUID, request: Request, identity: Identity, db: Db):
         """Delete only an owned document's known generations, never a filename match."""
+        db.scalar(select(User).where(User.id == identity.user_id).with_for_update())
         paper = db.scalar(select(Paper).where(Paper.id == str(document_id), Paper.owner_id == identity.user_id, Paper.collection == CONFIG.QDRANT_COLLECTION).with_for_update())
         if paper is None or paper.status == "deleted":
             raise HTTPException(404, "Document not found")
@@ -354,6 +370,8 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
             logger.exception("Vector cleanup failed for document %s", paper.id)
             raise HTTPException(503, "Paper cleanup incomplete; retry deletion") from exc
         paper.status = "deleted"
+        db.execute(delete(PaperBookmark).where(PaperBookmark.owner_id == identity.user_id,
+            PaperBookmark.source_key == f"document:{paper.id}"))
         db.commit()
         return {"message": "Paper deleted"}
 

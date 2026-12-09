@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import blueMagnifier from "./assets/library-empty/blue-magnifier.svg";
 import darkFile from "./assets/library-empty/dark-file.svg";
 import greenDocument from "./assets/library-empty/green-document.svg";
@@ -6,15 +6,16 @@ import orangeFolder from "./assets/library-empty/orange-folder.svg";
 import pinkDocument from "./assets/library-empty/pink-document.svg";
 import yellowCloud from "./assets/library-empty/yellow-cloud.svg";
 import yellowSparkle from "./assets/library-empty/yellow-sparkle.svg";
-import metadataDot from "./assets/metadata-dot.svg";
 import Icon from "./Icons";
 import LibraryPaperMenu from "./LibraryPaperMenu";
+import LibraryPaperText from "./LibraryPaperText";
+import { paperMatchesQuery, paperTitle } from "./paperActions";
 import { pendingPaperStatuses } from "./paperStatus";
 import { uploadPaper } from "./uploadPaper";
 import useApi from "./useApi";
 
 /** Display durable private papers/jobs; reloading does not lose processing state. */
-export default function KnowledgeBase({ onMenu, onUnbookmark }) {
+export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperUrl, onViewPaper }) {
   const api = useApi();
   const [documents, setDocuments] = useState([]);
   const [saved, setSaved] = useState([]);
@@ -52,16 +53,20 @@ export default function KnowledgeBase({ onMenu, onUnbookmark }) {
 
   const search = query.trim().toLowerCase();
   const readyCount = documents.filter((paper) => paper.status === "ready").length;
-  const visiblePapers = (section === "saved" ? saved : documents).filter((paper) =>
-    [paper.title, paper.file_name, paper.arxiv_id, ...(paper.authors ?? [])].some((value) => value?.toLowerCase().includes(search)));
+  const visiblePapers = (section === "saved" ? saved : documents).filter((paper) => paperMatchesQuery(paper, search));
 
-  function paperRemoved(paper, fromSaved) {
-    if (fromSaved) {
+  function bookmarkChanged(paper, bookmarkId) {
+    if (!bookmarkId) {
       setSaved((current) => current.filter((row) => row.bookmark_id !== paper.bookmark_id));
       onUnbookmark(paper.bookmark_id);
-    } else {
-      setDocuments((current) => current.filter((row) => row.document_id !== paper.document_id));
-    }
+    } else onBookmark(paper, bookmarkId);
+    setDocuments((current) => current.map((row) => row.id === paper.id || (paper.bookmark_id && row.bookmark_id === paper.bookmark_id)
+      ? { ...row, bookmark_id: bookmarkId } : row));
+    setRefreshVersion((value) => value + 1);
+  }
+
+  function paperRemoved(paper) {
+    setDocuments((current) => current.filter((row) => row.document_id !== paper.document_id));
     setRefreshVersion((value) => value + 1);
   }
 
@@ -93,7 +98,7 @@ export default function KnowledgeBase({ onMenu, onUnbookmark }) {
             </div>
             <p>Add papers to your private library. Ready papers remain available while others process.</p>
           </div>
-          <button className="primary-button" onClick={() => fileInputRef.current?.click()} disabled={uploading}><Icon name="upload" />{uploading ? "Uploading…" : "Add paper"}</button>
+          <button className="primary-button" onClick={() => fileInputRef.current?.click()} disabled={uploading}><Icon name="upload" strokeWidth={2.2} />{uploading ? "Uploading…" : "Add paper"}</button>
           <input ref={fileInputRef} type="file" accept="application/pdf,.pdf" hidden onChange={handleUpload} />
         </div>
         {error && <div className="inline-error" role="alert"><span>{error}</span><button onClick={() => { setError(""); setRefreshVersion((value) => value + 1); }}>Retry</button></div>}
@@ -113,49 +118,23 @@ export default function KnowledgeBase({ onMenu, onUnbookmark }) {
           {loading ? <LibrarySkeleton /> : visiblePapers.length === 0 ? (
             <LibraryEmptyState searching={Boolean(search)} saved={section === "saved"} />
           ) : visiblePapers.map((paper) => <LibraryPaperRow key={paper.id} paper={paper} saved={section === "saved"}
-            onRemoved={paperRemoved} onFeedback={(text, error = false) => setActionFeedback({ text, error })} />)}
+            href={paperUrl(paper.id)} onView={onViewPaper} onBookmark={bookmarkChanged} onRemoved={paperRemoved}
+            onFeedback={(text, error = false) => setActionFeedback({ text, error })} />)}
         </div>
       </section>
     </div>
   );
 }
 
-const libraryDate = new Intl.DateTimeFormat(undefined, {
-  month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
-});
-
-function LibraryPaperRow({ paper, saved, onRemoved, onFeedback }) {
-  const name = paper.title || paper.file_name;
-  const title = name.replace(/\.pdf$/i, "") || name;
-  const year = paper.year ?? paper.first_submitted?.slice(0, 4);
-  const venue = paper.venue || (paper.arxiv_id ? "arXiv" : null);
-  const citations = paper.citation_count;
-  const timestamp = paper.created_at || paper.saved_at;
-  const date = timestamp ? new Date(timestamp) : null;
-  const metadata = [
-    citations != null && <span key="citations"><strong>{citations.toLocaleString()}</strong> {citations === 1 ? "Citation" : "Citations"}</span>,
-    year && <strong key="year">{year}</strong>,
-    venue && <span key="venue">{venue}</span>,
-    date && !Number.isNaN(date.getTime()) && (
-      <time key="date" dateTime={timestamp} title={paper.created_at ? "Upload date" : "Saved date"}>
-        {paper.created_at ? "" : "Saved "}{libraryDate.format(date)}
-      </time>
-    ),
-  ].filter(Boolean);
+function LibraryPaperRow({ paper, saved, href, onView, onBookmark, onRemoved, onFeedback }) {
+  const title = paperTitle(paper);
 
   return (
     <article className="library-paper-row">
       <Icon name="document" size={21} />
-      <div className="library-paper-details">
-        <h2 title={title}>{title}</h2>
-        {metadata.length > 0 && <p className="library-paper-metadata">
-          {metadata.map((field, index) => <Fragment key={field.key}>
-            {index > 0 && <img className="library-paper-dot" src={metadataDot} alt="" width={4} height={4} />}
-            {field}
-          </Fragment>)}
-        </p>}
-      </div>
-      <LibraryPaperMenu paper={paper} title={title} saved={saved} onRemoved={onRemoved} onFeedback={onFeedback} />
+      <LibraryPaperText paper={paper} title={title} heading />
+      <LibraryPaperMenu paper={paper} title={title} saved={saved} href={href} onView={onView} onBookmark={onBookmark}
+        onRemoved={onRemoved} onFeedback={onFeedback} />
     </article>
   );
 }

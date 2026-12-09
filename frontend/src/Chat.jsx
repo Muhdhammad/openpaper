@@ -4,6 +4,7 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import binoculars from "./assets/binoculars.svg";
+import AttachPapersDialog from "./AttachPapersDialog";
 import { formatAnswerMarkdown } from "./answerMarkdown";
 import Icon, { OpenPaperMark } from "./Icons";
 import LandingHeading from "./LandingHeading";
@@ -19,21 +20,18 @@ const promptSuggestions = [
   { label: "Discover related papers", prompt: "Find papers related to ", discovery: true },
 ];
 
-export default function Chat({ messages, streamingReply, canShare, loading, onSend, researchEnabled, discoveryEnabled, mode, onModeChange, researchRuns = [], researchStarting, researchExecuting, quickAnswerLoading, onResumeResearch, onCancelResearch, renderPublication, publicationScoped, onMenu, onHome, onHistory, onShare, onOpenLibrary }) {
+export default function Chat({ messages, streamingReply, canShare, loading, onSend, initialPaper, researchEnabled, discoveryEnabled, mode, onModeChange, researchRuns = [], researchStarting, researchExecuting, quickAnswerLoading, onResumeResearch, onCancelResearch, renderPublication, publicationScoped, onMenu, onHome, onHistory, onShare, onOpenLibrary }) {
   const api = useApi();
   const [input, setInput] = useState("");
-  const [selectedPaper, setSelectedPaper] = useState(null);
+  const [selectedPapers, setSelectedPapers] = useState(() => initialPaper ? [{ id: initialPaper.id, title: initialPaper.file_name }] : []);
   const [findPapers, setFindPapers] = useState(false);
   const canDiscover = researchEnabled && Boolean(discoveryEnabled);
   const findingPapers = mode === "Research" && canDiscover && findPapers;
-  const [papers, setPapers] = useState([]);
-  const [loadingPapers, setLoadingPapers] = useState(false);
-  const [papersError, setPapersError] = useState(false);
+  const [paperPickerOpen, setPaperPickerOpen] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadFeedback, setUploadFeedback] = useState(null);
   const [openMenu, setOpenMenu] = useState(null);
   const dropdownRef = useRef(null);
-  const actionsRef = useRef(null);
   const textareaRef = useRef(null);
   const messagesEndRef = useRef(null);
   const scrollRef = useRef(null);
@@ -43,7 +41,7 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
 
   useEffect(() => {
     function closeDropdowns(event) {
-      if (!dropdownRef.current?.contains(event.target) && !actionsRef.current?.contains(event.target)) setOpenMenu(null);
+      if (!dropdownRef.current?.contains(event.target)) setOpenMenu(null);
     }
     document.addEventListener("mousedown", closeDropdowns);
     return () => document.removeEventListener("mousedown", closeDropdowns);
@@ -58,23 +56,9 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
     if (followActivity.current) messagesEndRef.current?.scrollIntoView({ block: "end" });
   }, [researchRuns, researchStarting, liveReply]);
 
-  async function openPapers() {
-    if (openMenu === "attach") {
-      setOpenMenu(null);
-      return;
-    }
-    setOpenMenu("attach");
-    if (loadingPapers || publicationScoped) return;
-    setLoadingPapers(true);
-    setPapersError(false);
-    try {
-      const data = await api("/documents");
-      setPapers((data.documents || []).filter((paper) => paper.status === "ready"));
-    } catch {
-      setPapersError(true);
-    } finally {
-      setLoadingPapers(false);
-    }
+  function openPapers() {
+    setOpenMenu(null);
+    setPaperPickerOpen(true);
   }
 
   async function sendMessage(prompt = input) {
@@ -83,7 +67,8 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
     setOpenMenu(null);
     setInput("");
     setFindPapers(false);
-    await onSend(question, selectedPaper ? [selectedPaper.id] : null, researchEnabled ? mode : "Quick answer", findingPapers);
+    const paperIds = selectedPapers.length ? selectedPapers.map((paper) => paper.id) : null;
+    await onSend(question, paperIds, researchEnabled ? mode : "Quick answer", findingPapers);
   }
 
   async function uploadFromChat(file) {
@@ -123,36 +108,21 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
     textareaRef.current?.focus();
   }
 
-  const paperOptions = { papers, loadingPapers, papersError, selectedPaper };
   const runsByRequest = new Map(researchRuns.map((run) => [run.request_id, run]));
   const visibleRequests = new Set(messages.filter((message) => message.role === "user").map((message) => message.request_id));
   const orphanedRuns = researchRuns.filter((run) => !visibleRequests.has(run.request_id) && ["waiting_papers", "queued", "running"].includes(run.status));
   const activityProps = { executing: researchExecuting, onResume: onResumeResearch, onCancel: onCancelResearch, enabled: researchEnabled };
   const composerProps = {
-    input, setInput, handleKeyDown, sendMessage, loading, selectedPaper, setSelectedPaper,
+    input, setInput, handleKeyDown, sendMessage, loading, selectedPapers, setSelectedPapers,
     dropdownRef, textareaRef, mode, setMode: onModeChange,
     openMenu, setOpenMenu, researchEnabled, canDiscover, publicationScoped, findingPapers, setPaperSearch,
     onUpload: uploadFromChat, uploading,
   };
 
   const chatActions = (
-    <div className="chat-actions" ref={actionsRef} onKeyDown={(event) => {
-      if (event.key === "Escape" && openMenu === "attach") {
-        actionsRef.current.querySelector('[aria-expanded="true"]')?.focus();
-        setOpenMenu(null);
-      }
-    }}>
+    <div className="chat-actions">
       <div className="chat-action-menu">
-        <button type="button" aria-expanded={openMenu === "attach"} onClick={openPapers}><Icon name="paperclip" />Attach papers</button>
-        {openMenu === "attach" && <div className="floating-menu chat-action-options">
-          {publicationScoped ? <span>Using the approved paper selection.</span> : <PaperOptions {...paperOptions} onSelect={(paper) => {
-            setFindPapers(false);
-            setSelectedPaper(paper);
-            setOpenMenu(null);
-            textareaRef.current?.focus();
-          }} />}
-          <button type="button" onClick={onOpenLibrary}>Upload PDF in the Library</button>
-        </div>}
+        <button type="button" aria-haspopup="dialog" aria-expanded={paperPickerOpen} onClick={openPapers}><Icon name="paperclip" />Attach papers</button>
       </div>
     </div>
   );
@@ -210,6 +180,12 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
           </div>
         </section>
       )}
+      {paperPickerOpen && <AttachPapersDialog selectedPapers={selectedPapers} onClose={() => setPaperPickerOpen(false)}
+        onApply={(papers) => {
+          setSelectedPapers(papers);
+          setFindPapers(false);
+          textareaRef.current?.focus();
+        }} onOpenLibrary={onOpenLibrary} />}
     </div>
   );
 }
@@ -304,7 +280,7 @@ function WorkspaceHeader({ canShare, onMenu, onHome, onHistory, onShare }) {
   );
 }
 
-function Composer({ compact = false, input, setInput, handleKeyDown, sendMessage, loading, selectedPaper, setSelectedPaper, dropdownRef, textareaRef, mode, setMode, openMenu, setOpenMenu, researchEnabled, canDiscover, publicationScoped, findingPapers, setPaperSearch, onUpload, uploading }) {
+function Composer({ compact = false, input, setInput, handleKeyDown, sendMessage, loading, selectedPapers, setSelectedPapers, dropdownRef, textareaRef, mode, setMode, openMenu, setOpenMenu, researchEnabled, canDiscover, publicationScoped, findingPapers, setPaperSearch, onUpload, uploading }) {
   const fileInputRef = useRef(null);
   const promptLabel = findingPapers ? "Describe the papers you want to find…" : compact ? "Ask a follow-up…" : "Ask about your papers…";
   const modeLabel = mode === "Research" ? "Research mode" : mode;
@@ -358,18 +334,19 @@ function Composer({ compact = false, input, setInput, handleKeyDown, sendMessage
                 textareaRef.current?.focus();
               }}>Find papers</button>
           </div>
-          {!findingPapers && publicationScoped && <span className="composer-scope"><Icon name="layers" size={15} />Approved selection</span>}
-          {!findingPapers && !publicationScoped && selectedPaper && (
-            <div className="composer-attachment" title={selectedPaper.file_name}>
-              <Icon name="file" size={14} /><span>{selectedPaper.file_name}</span>
-              <button type="button" aria-label="Remove attached paper" onClick={() => {
-                setSelectedPaper(null);
+          {!findingPapers && publicationScoped && !selectedPapers.length && <span className="composer-scope"><Icon name="layers" size={15} />Approved selection</span>}
+          {!findingPapers && selectedPapers.length > 0 && (
+            <div className="composer-attachment" title={selectedPapers[0].title}>
+              <Icon name="file" size={14} /><span className="composer-attachment-title">{selectedPapers[0].title}</span>
+              {selectedPapers.length > 1 && <span className="composer-attachment-count" aria-label={`${selectedPapers.length - 1} more attached papers`}>+{selectedPapers.length - 1}</span>}
+              <button type="button" aria-label="Clear paper attachments" onClick={() => {
+                setSelectedPapers([]);
                 textareaRef.current?.focus();
               }}><Icon name="x" size={14} /></button>
             </div>
           )}
         </div>
-        <button className="send-button" type="button" disabled={!input.trim() || loading} onClick={() => sendMessage()} aria-label={findingPapers ? "Search for papers" : "Send message"}><Icon name="arrowUp" size={20} /></button>
+        <button className="send-button" type="button" disabled={!input.trim() || loading} onClick={() => sendMessage()} aria-label={findingPapers ? "Search for papers" : "Send message"}><Icon name="arrowUp" size={20} strokeWidth={2.2} /></button>
       </div>
     </div>
   );
@@ -377,14 +354,4 @@ function Composer({ compact = false, input, setInput, handleKeyDown, sendMessage
 
 function UploadFeedback({ feedback }) {
   return <p className={`composer-upload-feedback${feedback?.error ? " is-error" : ""}`} role="status">{feedback?.text}</p>;
-}
-
-function PaperOptions({ papers, loadingPapers, papersError, selectedPaper, onSelect }) {
-  return <>
-    {selectedPaper && <button type="button" onClick={() => onSelect(null)}>Clear attachment</button>}
-    {loadingPapers && <span role="status">Loading library…</span>}
-    {papersError && <span role="status">Could not load the paper library.</span>}
-    {!loadingPapers && !papersError && papers.length === 0 && <span>No ready papers in the library.</span>}
-    {!loadingPapers && !papersError && papers.map((paper) => <button type="button" key={paper.id} aria-pressed={selectedPaper?.id === paper.id} onClick={() => onSelect(paper)}>{paper.file_name}</button>)}
-  </>;
 }

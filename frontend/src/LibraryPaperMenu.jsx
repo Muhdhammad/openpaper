@@ -1,17 +1,18 @@
 import { useEffect, useId, useRef, useState } from "react";
 import Icon from "./Icons";
+import { usePaperActions } from "./paperActions";
 import { pendingPaperStatuses } from "./paperStatus";
 import useApi from "./useApi";
 
-export default function LibraryPaperMenu({ paper, title, saved, onRemoved, onFeedback }) {
+export default function LibraryPaperMenu({ paper, title, saved, href, onView, onBookmark, onRemoved, onFeedback }) {
   const api = useApi();
   const menuId = useId();
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const source = paper.doi ? `https://doi.org/${encodeURIComponent(paper.doi).replaceAll("%2F", "/")}` : paper.abstract_url;
-  const canRemoveSaved = saved && Boolean(paper.bookmark_id);
+  const { copyCitation, viewUploadedPdf, openingPdf } = usePaperActions(paper, onFeedback);
+  const bookmarked = Boolean(paper.bookmark_id);
   const canDelete = !saved && Boolean(paper.document_id);
 
   useEffect(() => {
@@ -46,35 +47,19 @@ export default function LibraryPaperMenu({ paper, title, saved, onRemoved, onFee
     triggerRef.current.focus({ preventScroll: true });
   }
 
-  async function copyCitation() {
+  async function toggleBookmark() {
     closeMenu();
-    const authors = paper.authors?.join(", ");
-    const year = paper.year || paper.first_submitted?.slice(0, 4) || "n.d.";
-    const citationTitle = /[.!?]$/.test(title) ? title : `${title}.`;
-    const citation = [authors && `${authors}.`, `(${year}).`, citationTitle,
-      paper.venue || (paper.arxiv_id ? "arXiv" : null), source].filter(Boolean).join(" ");
-    try {
-      await navigator.clipboard.writeText(citation);
-      onFeedback("Citation copied.");
-    } catch {
-      onFeedback("Could not copy the citation.", true);
-    }
-  }
-
-  async function viewUploadedPdf() {
-    closeMenu();
-    const tab = window.open("about:blank", "_blank");
-    if (!tab) { onFeedback("Allow pop-ups to open the PDF.", true); return; }
-    tab.opener = null;
     setBusy(true);
     try {
-      const pdf = await api(`/documents/${paper.document_id}/pdf`, { headers: { Accept: "application/pdf" } });
-      if (tab.closed) return;
-      const url = URL.createObjectURL(pdf);
-      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
-      tab.location.replace(url);
+      if (bookmarked) {
+        await api(`/paper-library/bookmarks/${paper.bookmark_id}`, { method: "DELETE" });
+        onBookmark(paper, null);
+      } else {
+        const { id } = await api(`/paper-library/${paper.id}/bookmark`, { method: "PUT" });
+        onBookmark(paper, id);
+      }
+      onFeedback(bookmarked ? "Removed from Saved." : "Paper saved.");
     } catch (failure) {
-      tab.close();
       onFeedback(failure.message, true);
     } finally {
       setBusy(false);
@@ -83,13 +68,12 @@ export default function LibraryPaperMenu({ paper, title, saved, onRemoved, onFee
 
   async function removePaper() {
     closeMenu();
-    if (canDelete && !window.confirm(`Delete “${title}” from your Library?`)) return;
+    if (!window.confirm(`Delete “${title}” from your Library?`)) return;
     setBusy(true);
     try {
-      const path = canRemoveSaved ? `/paper-library/bookmarks/${paper.bookmark_id}` : `/documents/${paper.document_id}`;
-      await api(path, { method: "DELETE" });
-      onRemoved(paper, canRemoveSaved);
-      onFeedback(canRemoveSaved ? "Removed from Saved." : "Paper deleted from Library.");
+      await api(`/documents/${paper.document_id}`, { method: "DELETE" });
+      onRemoved(paper);
+      onFeedback("Paper deleted from Library.");
     } catch (failure) {
       onFeedback(failure.message, true);
     } finally {
@@ -100,20 +84,26 @@ export default function LibraryPaperMenu({ paper, title, saved, onRemoved, onFee
   return (
     <>
       <button className="library-paper-more" type="button" ref={triggerRef} title="Paper actions"
-        aria-label={`Actions for ${title}`} aria-controls={menuId} aria-expanded={open} disabled={busy}
+        aria-label={`Actions for ${title}`} aria-controls={menuId} aria-expanded={open} disabled={busy || openingPdf}
         popoverTarget={menuId} onClick={toggleMenu}>
         <Icon name="more" size={18} />
       </button>
       <div className="chat-row-menu library-paper-menu" ref={menuRef} id={menuId} popover="auto" role="group"
         aria-label={`Actions for ${title}`} onToggle={(event) => setOpen(event.currentTarget.matches(":popover-open"))}>
-        {source && <a href={source} target="_blank" rel="noreferrer" onClick={closeMenu}><Icon name="external" />View paper</a>}
+        <a href={href} onClick={(event) => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          closeMenu();
+          onView(paper.id);
+        }}><Icon name="document" />View paper</a>
         {paper.pdf_url ? <a href={paper.pdf_url} target="_blank" rel="noreferrer" onClick={closeMenu}><Icon name="file" />View PDF</a>
-          : paper.document_id && <button type="button" onClick={viewUploadedPdf}><Icon name="file" />View PDF</button>}
-        <button type="button" onClick={copyCitation}><Icon name="copy" />Copy citation</button>
-        {(canRemoveSaved || canDelete) && <>
+          : paper.document_id && paper.status !== "deleted" && <button type="button" onClick={() => { closeMenu(); viewUploadedPdf(); }}><Icon name="file" />View PDF</button>}
+        <button type="button" onClick={() => { closeMenu(); copyCitation(); }}><Icon name="copy" />Copy citation</button>
+        <button type="button" onClick={toggleBookmark}><Icon name={bookmarked ? "bookmarkFilled" : "bookmark"} />{bookmarked ? "Remove from Saved" : "Save paper"}</button>
+        {canDelete && <>
           <hr />
-          <button type="button" data-action="delete" disabled={canDelete && pendingPaperStatuses.has(paper.status)} onClick={removePaper}>
-            <Icon name={canRemoveSaved ? "bookmark" : "trash"} />{canRemoveSaved ? "Remove from Saved" : "Delete from Library"}
+          <button type="button" data-action="delete" disabled={pendingPaperStatuses.has(paper.status)} onClick={removePaper}>
+            <Icon name="trash" />Delete from Library
           </button>
         </>}
       </div>

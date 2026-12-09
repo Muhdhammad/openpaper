@@ -220,6 +220,45 @@ def bookmark_candidate(db, run, candidate):
     return bookmark
 
 
+def owned_library_card(db, owner_id, paper_id):
+    library = library_cards(db, owner_id)
+    for rows in library.values():
+        for card in rows:
+            if card["id"] == paper_id:
+                return card
+    for card in library["papers"]:
+        if card.get("import_id") == paper_id:
+            return card
+    raise HTTPException(404, "Paper not found")
+
+
+def bookmark_library_paper(db, owner_id, paper_id):
+    """Save an owned library entry without reserving a second import."""
+    db.scalar(select(User).where(User.id == owner_id).with_for_update())
+    card = owned_library_card(db, owner_id, paper_id)
+    if card.get("bookmark_id"):
+        return card["bookmark_id"]
+
+    import_id = card.get("import_id")
+    if import_id:
+        key = f"arxiv:{card['arxiv_id']}"
+        metadata = {field: card[field] for field in (
+            "arxiv_id", "title", "abstract", "authors", "first_submitted", "updated", "year", "venue", "doi",
+            "origins", "citation_count", "citation_source", "importable", "abstract_url", "pdf_url",
+        ) if field in card}
+    else:
+        key = f"document:{card['document_id']}"
+        metadata = {}
+    bookmark = db.scalar(select(PaperBookmark).where(PaperBookmark.owner_id == owner_id, PaperBookmark.source_key == key))
+    if bookmark is None:
+        bookmark = PaperBookmark(owner_id=owner_id, source_key=key, paper_metadata=metadata)
+        db.add(bookmark)
+    if import_id and not bookmark.import_id:
+        bookmark.import_id = import_id
+    db.flush()
+    return bookmark.id
+
+
 def library_cards(db, owner_id):
     """Return owned PDF cards and saved entries with import status."""
     documents = db.scalars(select(Paper).where(
@@ -232,6 +271,8 @@ def library_cards(db, owner_id):
     rows = db.execute(_with_ingestion_progress(statement)).all()
     imports = {row[0].id: row for row in rows}
     bookmark_ids = {bookmark.import_id: bookmark.id for bookmark in bookmarks if bookmark.import_id}
+    document_bookmarks = {bookmark.source_key.removeprefix("document:"): bookmark.id for bookmark in bookmarks
+                          if bookmark.source_key.startswith("document:")}
     missing_metadata = [imported.id for imported, _, _ in rows if imported.paper_metadata is None]
     legacy_candidates = db.scalars(select(PublicationCandidate).where(PublicationCandidate.import_id.in_(missing_metadata))
                                     .order_by(PublicationCandidate.id)).all() if missing_metadata else []
@@ -248,15 +289,22 @@ def library_cards(db, owner_id):
             document_imports.setdefault(paper.id, card)
         else:
             pending.append({**card, "id": imported.id})
-    cards = pending + [{**paper_payload(paper), "document_id": paper.id, **document_imports.get(paper.id, {})}
-                       for paper in documents]
-    saved = [{
-        **bookmark.paper_metadata, **_import_progress(*imports.get(bookmark.import_id, (None, None, None))),
-        "id": bookmark.id, "bookmark_id": bookmark.id, "saved_at": bookmark.created_at.isoformat(),
-    } for bookmark in bookmarks]
-    upload_dates = {paper.id: paper.created_at.isoformat() for paper in documents}
-    for card in saved:
-        card["created_at"] = upload_dates.get(card["document_id"])
+    owned_cards = {}
+    for paper in documents:
+        card = {**paper_payload(paper), "document_id": paper.id, **document_imports.get(paper.id, {})}
+        card["bookmark_id"] = card.get("bookmark_id") or document_bookmarks.get(paper.id)
+        owned_cards[paper.id] = card
+    cards = pending + list(owned_cards.values())
+    saved = []
+    for bookmark in bookmarks:
+        if bookmark.source_key.startswith("document:"):
+            card = owned_cards.get(bookmark.source_key.removeprefix("document:"))
+            if card is None:
+                continue
+        else:
+            card = {**bookmark.paper_metadata, **_import_progress(*imports.get(bookmark.import_id, (None, None, None)))}
+            card["created_at"] = owned_cards.get(card["document_id"], {}).get("created_at")
+        saved.append({**card, "id": bookmark.id, "bookmark_id": bookmark.id, "saved_at": bookmark.created_at.isoformat()})
     return {"papers": cards, "saved": saved}
 
 
