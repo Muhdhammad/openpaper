@@ -96,6 +96,20 @@
 .openpaper-workspace .new-chat-button:hover,
 .openpaper-workspace .sidebar-nav-item:hover { background: #292929; opacity: 1; }
 
+.openpaper-workspace .sidebar-nav .sidebar-shortcut {
+  display: inline-block;
+  height: auto;
+  margin-inline-start: auto;
+  padding: 0;
+  border: 0;
+  color: var(--ink-3);
+  background: transparent;
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  opacity: 1;
+}
+
 .search-star-trigger::before {
   content: "";
   flex: none;
@@ -461,7 +475,7 @@
   gap: 5px;
   padding: 0 4px 0 8px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 999px;
   color: var(--ink-2);
   font-size: 12px;
 }
@@ -687,6 +701,14 @@
 }
 .openpaper-workspace .source-chip { cursor: default; }
 .openpaper-workspace .message.user .message-content { border-color: var(--chat-edge); background: var(--panel); }
+.streaming-word { animation: streaming-word-in 500ms ease both; transition: color 700ms ease; }
+.streaming-word[data-fresh] { color: #77aaff; }
+.streaming-caret { display: inline-block; width: 2px; height: .9em; margin-inline-start: 2px; border-radius: 2px; background: #77aaff; vertical-align: -.08em; animation: streaming-caret-pulse 1s ease-in-out infinite alternate; }
+@keyframes streaming-word-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes streaming-caret-pulse { from { opacity: .45; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .streaming-word, .streaming-caret { animation: none; transition: none; }
+}
 .openpaper-workspace .library-page .library-empty strong { font-family: inherit; }
 .openpaper-workspace .library-content { width: min(780px, calc(100% - 32px)); }
 .openpaper-workspace .library-title-row { column-gap: 14px; }
@@ -1054,6 +1076,8 @@
 .attach-paper-choice { grid-template-columns: 18px minmax(0, 1fr); min-height: 54px; flex-shrink: 0; }
 .attach-paper-choice:hover, .attach-paper-choice:has(:focus-visible), .attach-paper-choice[data-selected] { background: var(--hover); }
 .attach-paper-choice > input { width: 15px; height: 15px; margin: 0; accent-color: #157ae4; cursor: pointer; }
+.attach-paper-choice :is(.library-paper-title, .library-paper-metadata) { font-weight: 350; }
+.attach-paper-choice .library-paper-metadata strong { font-weight: 450; }
 .attach-paper-unready-heading { flex-shrink: 0; margin: 8px 10px 0; }
 .attach-paper-unready:hover { background: transparent; }
 .attach-paper-unready, .attach-paper-unready > input { cursor: default; }
@@ -1069,6 +1093,7 @@
   .openpaper-sidebar-collapsed .sidebar-topline { justify-content: space-between; gap: 2px; padding: 0; }
   .openpaper-sidebar-collapsed .brand-button { flex: none; }
   .openpaper-sidebar-collapsed :is(.brand-name, .new-chat-button span, .sidebar-nav-item span, .account-copy, .sidebar-recents) { display: none; }
+  .openpaper-workspace.openpaper-sidebar-collapsed .sidebar-nav .sidebar-shortcut { display: none; }
   .openpaper-sidebar-collapsed .workspace-sidebar-panel { padding: 8px 6px 6px; border-radius: 20px; }
   .openpaper-sidebar-collapsed :is(.new-chat-button, .sidebar-nav-item) { justify-content: center; padding: 0; }
   .openpaper-sidebar-collapsed .account-row { height: auto; flex-direction: column; padding: 8px 0 0; }

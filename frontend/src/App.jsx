@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useEffectEvent, useRef, useCallback } from "react";
 import { UserButton, useClerk, useUser } from "@clerk/react";
 import useApi from "./useApi";
 import Chat from "./Chat";
@@ -81,6 +81,24 @@ export default function App() {
     const dialog = shareRef.current;
     if (dialog && !dialog.open) dialog.showModal();
   }
+
+  const handleWorkspaceShortcut = useEffectEvent((event) => {
+    if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || (!event.ctrlKey && !event.metaKey)) return;
+    if (document.querySelector("dialog[open]")) return;
+    const key = event.key.toLowerCase();
+    if (key === "k" && !event.shiftKey) {
+      event.preventDefault();
+      openHistory();
+    } else if (key === "o" && event.shiftKey) {
+      event.preventDefault();
+      newChat();
+    }
+  });
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleWorkspaceShortcut);
+    return () => window.removeEventListener("keydown", handleWorkspaceShortcut);
+  }, []);
 
   const refreshThreads = useCallback(async (signal) => {
     const version = ++threadListVersion.current;
@@ -493,12 +511,14 @@ export default function App() {
 
         <div className="workspace-sidebar-panel" id="workspace-sidebar-panel">
           <nav className="sidebar-nav" aria-label="Main navigation">
-            <button className="new-chat-button" aria-label="New chat" title="New chat" onClick={newChat}>
+            <button className="new-chat-button" aria-label="New chat" title="New chat (Ctrl+Shift+O)" aria-keyshortcuts="Control+Shift+O Meta+Shift+O" onClick={newChat}>
               <Icon name="plus" />
               <span>New chat</span>
+              <kbd className="sidebar-shortcut" aria-hidden="true">Ctrl + Shift + O</kbd>
             </button>
-            <button className="sidebar-nav-item search-star-trigger" type="button" aria-label="Search" title="Search" aria-haspopup="dialog" onClick={openHistory}>
+            <button className="sidebar-nav-item search-star-trigger" type="button" aria-label="Search" title="Search (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K" aria-haspopup="dialog" onClick={openHistory}>
               <span>Search</span>
+              <kbd className="sidebar-shortcut" aria-hidden="true">Ctrl + K</kbd>
             </button>
             <button className={`sidebar-nav-item ${page !== "chat" ? "active" : ""}`} aria-label="Library" title="Library" onClick={() => navigate("kb")} aria-current={page !== "chat" ? "page" : undefined}>
               <Icon name="layers" />

@@ -5,11 +5,13 @@ import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import binoculars from "./assets/binoculars.svg";
 import AttachPapersDialog from "./AttachPapersDialog";
+import { StreamingMarkdownTail } from "./components/assistant-ui/StreamingText";
 import { formatAnswerMarkdown } from "./answerMarkdown";
 import Icon, { OpenPaperMark } from "./Icons";
 import LandingHeading from "./LandingHeading";
 import { pendingPaperStatuses } from "./paperStatus";
 import ResearchActivity from "./ResearchActivity";
+import { markStreamingTail } from "./streamingMarkdown";
 import { uploadPaper } from "./uploadPaper";
 import useApi from "./useApi";
 
@@ -219,7 +221,9 @@ function ChatMessage({ message, streaming = false }) {
     <article className={`message ${message.role} ${message.error ? "message-error" : ""}`}
       aria-label={user ? "Your message" : "OpenPaper response"} tabIndex={user && timestamp ? 0 : undefined}>
       <div className="message-body">
-        <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={[rehypeKatex]}>{markdown}</ReactMarkdown></div>
+        <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]}
+          rehypePlugins={streaming ? [rehypeKatex, markStreamingTail] : [rehypeKatex]}
+          components={streaming ? { "openpaper-streaming-text": StreamingMarkdownTail } : undefined}>{markdown}</ReactMarkdown></div>
         {message.sources?.length > 0 && (
           <div className="message-sources">
             <span className="source-heading">Sources</span>
