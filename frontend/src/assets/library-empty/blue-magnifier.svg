@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="104" height="83" viewBox="509 363 104 83" role="img" aria-label="Blue magnifying glass">
+  <defs>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#08a5f8"/>
+      <stop offset="1" stop-color="#04a0f5"/>
+    </linearGradient>
+  </defs>
+  <g fill="none" stroke="url(#blue)" stroke-width="10.6" stroke-linecap="round">
+    <path d="m578.7 420.4 26 14.1"/>
+    <ellipse cx="550.3" cy="404" rx="32.7" ry="32.9"/>
+  </g>
+</svg>

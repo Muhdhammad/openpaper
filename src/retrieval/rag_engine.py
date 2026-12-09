@@ -101,6 +101,7 @@ class RAG:
     Provide a clear, accurate answer following these rules:
 
     1. ANSWER GUIDELINES:
+    - Start with the answer itself. Skip preambles such as "Based on the provided context" or "Here is a summary of the paper".
     - Use only the information from the context and chat history above
     - If the question is conversational, answer from chat history directly without needing context
     - Be specific: cite numbers, percentages, method names, or results when relevant
@@ -108,13 +109,13 @@ class RAG:
     - Do not rephrase unless necessary; prefer wording from the context.
 
     2. IF INFORMATION IS MISSING:
-    - State clearly: "The provided context does not contain information about [topic]."
+    - Say which detail the available sources do not establish.
     - Do NOT speculate or use external knowledge
 
     3. FORMAT:
     - Keep answers concise (2-4 sentences for simple questions, more for complex ones)
     - Use bullet points for lists or multiple components
-    - ALWAYS format ALL mathematical expressions, symbols and formulas using LaTeX
+    - Format mathematical expressions in LaTeX. Use $...$ for inline math and $$ on separate lines for display math. Keep LaTeX commands inside those delimiters.
 
     Answer:"""
 

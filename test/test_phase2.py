@@ -131,6 +131,20 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/ingestion-jobs/{alice['job_id']}", headers=self.headers("user_bob")).status_code, 404)
         self.assertEqual(len(self.client.get("/documents", headers=self.headers()).json()["documents"]), 1)
 
+    def test_library_preview_routes_keep_uploaded_papers_private(self):
+        content = b"%PDF-preview-test"
+        paper_id = self.upload(content=content).json()["document_id"]
+        pdf_url = f"/documents/{paper_id}/pdf"
+        references_url = f"/paper-library/{paper_id}/references"
+        self.assertEqual(self.client.get(pdf_url).status_code, 401)
+        self.assertEqual(self.client.get(pdf_url, headers=self.headers("user_bob")).status_code, 404)
+        self.assertEqual(self.client.get(references_url, headers=self.headers("user_bob")).status_code, 404)
+        response = self.client.get(pdf_url, headers=self.headers())
+        self.assertEqual(response.content, content)
+        self.assertEqual(response.headers["content-type"], "application/pdf")
+        self.assertEqual(response.headers["cache-control"], "private, no-store")
+        self.assertEqual(self.client.get(references_url, headers=self.headers()).json(), {"references": None})
+
     def test_duplicate_upload_reuses_job_and_removes_unused_staged_file(self):
         first, second = self.upload().json(), self.upload().json()
         self.assertEqual(first["job_id"], second["job_id"])

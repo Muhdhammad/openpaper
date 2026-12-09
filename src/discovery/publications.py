@@ -43,7 +43,8 @@ def _candidate_metadata(candidate):
         "abstract": candidate.abstract, "authors": candidate.authors,
         "first_submitted": candidate.published.isoformat() if candidate.published else None,
         "updated": candidate.updated.isoformat() if candidate.updated else None,
-        "year": details.get("year"), "origins": details.get("origins", ["arXiv"]),
+        "year": details.get("year"), "venue": details.get("venue"), "doi": details.get("doi"),
+        "origins": details.get("origins", ["arXiv"]),
         "citation_count": details.get("citations"), "citation_source": details.get("citation_source"),
         "importable": bool(candidate.arxiv_id),
         **links}
@@ -116,6 +117,10 @@ def store_candidates(db, run_id, papers):
         details = dict(record.discovery_metadata or {})
         if item.get("year") is not None:
             details["year"] = item["year"]
+        if item.get("venue"):
+            details["venue"] = item["venue"]
+        if item.get("doi"):
+            details["doi"] = item["doi"]
         if item.get("citations") is not None and (details.get("citation_source") != "Semantic Scholar" or item.get("citation_source") == "Semantic Scholar"):
             details.update(citations=item["citations"], citation_source=item.get("citation_source"))
         details["origins"] = list(dict.fromkeys(details.get("origins", []) + item.get("origins", ["arXiv"])))
@@ -247,8 +252,11 @@ def library_cards(db, owner_id):
                        for paper in documents]
     saved = [{
         **bookmark.paper_metadata, **_import_progress(*imports.get(bookmark.import_id, (None, None, None))),
-        "id": bookmark.id, "bookmark_id": bookmark.id,
+        "id": bookmark.id, "bookmark_id": bookmark.id, "saved_at": bookmark.created_at.isoformat(),
     } for bookmark in bookmarks]
+    upload_dates = {paper.id: paper.created_at.isoformat() for paper in documents}
+    for card in saved:
+        card["created_at"] = upload_dates.get(card["document_id"])
     return {"papers": cards, "saved": saved}
 
 

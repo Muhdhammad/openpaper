@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="105" height="88" viewBox="923 279 105 88" role="img" aria-label="Yellow cloud with a question mark">
+  <defs>
+    <linearGradient id="yellow" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#ffcd01"/>
+      <stop offset="1" stop-color="#ffc900"/>
+    </linearGradient>
+    <mask id="cutout" maskUnits="userSpaceOnUse" x="923" y="279" width="105" height="88">
+      <path fill="#fff" d="M923 279h105v88H923z"/>
+      <path d="M958.2 314.6c-.1-4.6 2.3-8 6.5-9.6 5-1.8 10.1.7 11.3 5.2 1.5 5.7-5.6 10.8-3.2 15.9" fill="none" stroke="#000" stroke-width="7.1" stroke-linecap="round"/>
+      <circle cx="976.6" cy="335.6" r="4.1"/>
+    </mask>
+  </defs>
+  <path mask="url(#cutout)" fill="url(#yellow)" d="M935.7 322.3c-1.8-17.4 8.7-34.6 24.8-39.1 12.8-3.6 26.5.6 34.8 12.1 12-1.7 22.5 2.8 27.1 12.2 6.4 13.3.1 27.4-13.6 33.8l-46.5 20.3c-13.6 5.9-26.7 1.5-33.3-9.6-5.9-9.9-3.3-21.3 6.7-29.7z"/>
+</svg>

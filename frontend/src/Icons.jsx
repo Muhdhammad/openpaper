@@ -23,6 +23,7 @@ export default function Icon({ name, size = 16, strokeWidth = 1.8, className = "
     trash: <><path d="M3 6h18M8 6V4h8v2M19 6l-1 15H6L5 6M10 11v5M14 11v5"/></>,
     upload: <><path d="M12 16V3m0 0L7 8m5-5 5 5"/><path d="M5 14v6h14v-6"/></>,
     file: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></>,
+    document: <><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7 8h10M7 12h10M7 16h6"/></>,
     bookmark: <path d="M6 20V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v15l-6-4Z"/>,
     bookmarkFilled: <path d="M6 20V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v15l-6-4Z" fill="currentColor"/>,
     external: <><path d="M13 5h6v6m-8 2 8-8"/><path d="M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></>,

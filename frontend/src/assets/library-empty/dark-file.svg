@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="516" height="638" viewBox="750 480 516 638" role="img" aria-label="Dark file with a folded corner">
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2=".9" y2="1">
+      <stop stop-color="#202020"/>
+      <stop offset=".62" stop-color="#232323"/>
+      <stop offset="1" stop-color="#242423"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#2b2b2b"/>
+      <stop offset="1" stop-color="#323232"/>
+    </linearGradient>
+    <filter id="shadow" x="750" y="480" width="516" height="638" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="12"/>
+    </filter>
+    <filter id="corner-shadow" x="1070" y="500" width="190" height="180" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <path id="outline" d="M822 514h282.5L1227 634.5V1040c0 19-14.7 33.7-33.7 33.7H822c-19 0-33.2-14.2-33.2-33.2V547.4c0-18.9 14.3-33.4 33.2-33.4z"/>
+    <clipPath id="paper-clip"><use href="#outline"/></clipPath>
+  </defs>
+  <use href="#outline" fill="#000" opacity=".52" transform="translate(0 10)" filter="url(#shadow)"/>
+  <use href="#outline" fill="url(#paper)" stroke="#323232" stroke-width="3.6" stroke-linejoin="round"/>
+  <g clip-path="url(#paper-clip)">
+    <path fill="#101010" opacity=".45" filter="url(#corner-shadow)" d="M1104 521v87c0 23 15 35 36 35h89z"/>
+    <path fill="url(#fold)" d="M1104.5 514v87.8c0 18.7 13.9 33 32.8 33h90.2z"/>
+  </g>
+</svg>

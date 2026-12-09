@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 import logging
 from pathlib import Path
+from requests import RequestException
 from typing import Annotated
 from uuid import UUID, uuid4
 from typing import Literal
@@ -14,7 +15,7 @@ from typing import Literal
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import delete, inspect, select, text
 from sqlalchemy.orm import Session
@@ -30,6 +31,7 @@ from src.core.models import Chat, IngestionJob, Message, Paper, utc_now
 from src.agent.service import ResearchService, owned_run, run_payload
 from src.core.models import PaperBookmark, ResearchRun, PublicationImport, PublicationCandidate
 from src.discovery.publications import approved_scope, bookmark_candidate, disclose_scope, library_cards
+from src.discovery.paper_search import PaperDiscovery
 from src.workers.acquisition import publish_import
 
 logger = logging.getLogger(__name__)
@@ -220,6 +222,39 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
     @application.get("/paper-library")
     def paper_library(identity: Identity, db: Db):
         return library_cards(db, identity.user_id)
+
+    @application.get("/paper-library/{paper_id}/references")
+    def paper_references(paper_id: UUID, identity: Identity, db: Db):
+        library = library_cards(db, identity.user_id)
+        paper = next((row for rows in library.values() for row in rows if row["id"] == str(paper_id)), None)
+        if paper is None:
+            raise HTTPException(404, "Paper not found")
+        discovery = PaperDiscovery()
+        try:
+            return {"references": discovery.references_for(paper.get("arxiv_id"), paper.get("abstract_url"))}
+        except (RequestException, ValueError):
+            raise HTTPException(502, "Could not load references") from None
+        finally:
+            discovery.close()
+
+    @application.get("/documents/{document_id}/pdf")
+    def document_pdf(document_id: UUID, identity: Identity, db: Db):
+        paper = db.scalar(select(Paper).where(
+            Paper.id == str(document_id), Paper.owner_id == identity.user_id,
+            Paper.collection == CONFIG.QDRANT_COLLECTION, Paper.status != "deleted"))
+        if paper is None:
+            raise HTTPException(404, "PDF unavailable")
+        stored_paths = db.scalars(select(IngestionJob.pdf_path).where(
+            IngestionJob.document_id == paper.id, IngestionJob.owner_id == identity.user_id,
+        ).order_by(IngestionJob.created_at.desc()))
+        root = CONFIG.UPLOAD_DIR.resolve()
+        owner_dir = root / sha256(identity.user_id.encode()).hexdigest()[:24]
+        for stored_path in stored_paths:
+            path = (root / stored_path).resolve()
+            if path.is_relative_to(owner_dir) and path.suffix.lower() == ".pdf" and path.is_file():
+                return FileResponse(path, media_type="application/pdf", filename=paper.file_name,
+                    content_disposition_type="inline", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+        raise HTTPException(404, "PDF unavailable")
 
     @application.put("/research-runs/{run_id}/papers/{paper_id}/bookmark")
     def save_discovery_paper(run_id: UUID, paper_id: UUID, request: Request, identity: Identity, db: Db):

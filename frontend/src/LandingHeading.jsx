@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { gsap } from "gsap";
 
-const initialHeading = "What do you want to know";
+const initialHeading = "What do you want to know?";
 const workHeading = "What should we work on?";
 const greetings = ["Morning, how are things?", "Afternoon, how are things?", "Evening, how are things?", "Moonlight, how are things?"];
 const headings = [initialHeading, workHeading, ...greetings];

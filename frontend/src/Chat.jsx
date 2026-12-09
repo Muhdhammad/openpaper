@@ -4,6 +4,7 @@ import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
 import "katex/dist/katex.min.css";
 import binoculars from "./assets/binoculars.svg";
+import { formatAnswerMarkdown } from "./answerMarkdown";
 import Icon, { OpenPaperMark } from "./Icons";
 import LandingHeading from "./LandingHeading";
 import { pendingPaperStatuses } from "./paperStatus";
@@ -94,7 +95,7 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
         setUploadFeedback({ text: result.message, error: true });
       } else {
         const state = pendingPaperStatuses.has(result.status) ? "is queued in" : "is already in";
-        setUploadFeedback({ text: `${file.name} ${state} Paper Library.` });
+        setUploadFeedback({ text: `${file.name} ${state} the Library.` });
       }
     } catch (failure) {
       setUploadFeedback({ text: failure.message, error: true });
@@ -150,7 +151,7 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
             setOpenMenu(null);
             textareaRef.current?.focus();
           }} />}
-          <button type="button" onClick={onOpenLibrary}>Upload PDF in Paper Library</button>
+          <button type="button" onClick={onOpenLibrary}>Upload PDF in the Library</button>
         </div>}
       </div>
     </div>
@@ -220,6 +221,7 @@ function ChatMessage({ message, streaming = false }) {
   const [copyState, setCopyState] = useState("");
   const copyTimer = useRef(null);
   const user = message.role === "user";
+  const markdown = user ? message.text : formatAnswerMarkdown(message.text);
   const date = message.created_at ? new Date(message.created_at) : null;
   const timestamp = date && !Number.isNaN(date.getTime()) &&
     <time className="message-time" dateTime={date.toISOString()} title={messageDate.format(date)}>{messageClock.format(date)}</time>;
@@ -229,7 +231,7 @@ function ChatMessage({ message, streaming = false }) {
   async function copyAnswer() {
     clearTimeout(copyTimer.current);
     try {
-      await navigator.clipboard.writeText(message.text);
+      await navigator.clipboard.writeText(markdown);
       setCopyState("Copied");
     } catch {
       setCopyState("Copy failed");
@@ -241,7 +243,7 @@ function ChatMessage({ message, streaming = false }) {
     <article className={`message ${message.role} ${message.error ? "message-error" : ""}`}
       aria-label={user ? "Your message" : "OpenPaper response"} tabIndex={user && timestamp ? 0 : undefined}>
       <div className="message-body">
-        <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={[rehypeKatex]}>{message.text}</ReactMarkdown></div>
+        <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={[rehypeKatex]}>{markdown}</ReactMarkdown></div>
         {message.sources?.length > 0 && (
           <div className="message-sources">
             <span className="source-heading">Sources</span>
@@ -294,7 +296,7 @@ function WorkspaceHeader({ canShare, onMenu, onHome, onHistory, onShare }) {
         <p className="chat-mcp-status" id="chat-mcp-status" role="status">{showMcpStatus ? "On the Way" : ""}</p>
       </div>
       <div className="chat-header-actions">
-        <button className="chat-history-trigger" type="button" onClick={onHistory} aria-label="History" aria-haspopup="dialog"><Icon name="history" size={17} /><span>History</span></button>
+        <button className="chat-history-trigger" type="button" onClick={onHistory} aria-label="History" aria-haspopup="dialog"><Icon name="history" size={22} /><span>History</span></button>
         {canShare && <button className="chat-share-trigger" type="button" aria-label="Share chat" title="Share chat" aria-haspopup="dialog" onClick={onShare}><Icon name="share" size={18} /></button>}
         <a className="chat-repo-link" href="https://github.com/Muhdhammad/openpaper" target="_blank" rel="noreferrer" aria-label="OpenPaper GitHub repository" title="View OpenPaper on GitHub" />
       </div>
@@ -317,7 +319,7 @@ function Composer({ compact = false, input, setInput, handleKeyDown, sendMessage
   }
 
   return (
-    <div className={`composer${compact ? " compact" : ""}${findingPapers ? " is-paper-search" : ""}`}>
+    <div className={`composer${compact ? " compact" : ""}`}>
       <textarea ref={textareaRef} rows={compact ? 1 : 2} value={input} aria-label={findingPapers ? "Paper search" : "Question"} placeholder={promptLabel} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} />
       <div className="composer-footer">
         <div className="composer-menus" ref={dropdownRef} onKeyDown={(event) => {
@@ -349,12 +351,12 @@ function Composer({ compact = false, input, setInput, handleKeyDown, sendMessage
             ))}</div>}
           </div>
           <div className="composer-menu composer-find-papers">
-            <button type="button" disabled={!canDiscover} aria-pressed={findingPapers}
+            <button className="search-star-trigger" type="button" disabled={!canDiscover} aria-pressed={findingPapers}
               title={!canDiscover ? "Paper discovery is unavailable on this server" : undefined} onClick={() => {
                 setPaperSearch(!findingPapers);
                 setOpenMenu(null);
                 textareaRef.current?.focus();
-              }}><Icon name="search" size={15} />Find papers</button>
+              }}>Find papers</button>
           </div>
           {!findingPapers && publicationScoped && <span className="composer-scope"><Icon name="layers" size={15} />Approved selection</span>}
           {!findingPapers && !publicationScoped && selectedPaper && (

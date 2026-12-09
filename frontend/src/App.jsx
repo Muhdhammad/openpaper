@@ -12,6 +12,10 @@ import "./Workspace.css";
 const historyDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 const millisecondsPerDay = 86_400_000;
 
+function workspacePage() {
+  return new URLSearchParams(window.location.search).get("view") === "library" ? "kb" : "chat";
+}
+
 function localCalendarDay(date) {
   return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / millisecondsPerDay;
 }
@@ -46,7 +50,7 @@ export default function App() {
   const [reviewId, setReviewId] = useState(null);
   const selectionVersion = useRef(0);
   const paperVersion = useRef(0);
-  const [page, setPage] = useState("chat");
+  const [page, setPage] = useState(workspacePage);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const historyRef = useRef(null);
@@ -155,7 +159,22 @@ export default function App() {
     if (run.workflow === "discover" && run.status === "awaiting_selection" && !run.selection_ids?.length) setReviewId(run.id);
   }
 
+  useEffect(() => {
+    function restorePage() {
+      setPage(workspacePage());
+      setMobileSidebarOpen(false);
+    }
+    window.addEventListener("popstate", restorePage);
+    return () => window.removeEventListener("popstate", restorePage);
+  }, []);
+
   function navigate(destination) {
+    if (destination !== workspacePage()) {
+      const url = new URL(window.location.href);
+      if (destination === "kb") url.searchParams.set("view", "library");
+      else url.searchParams.delete("view");
+      window.history.pushState(null, "", url);
+    }
     setPage(destination);
     setMobileSidebarOpen(false);
   }
@@ -458,13 +477,12 @@ export default function App() {
               <Icon name="plus" />
               <span>New chat</span>
             </button>
-            <button className="sidebar-nav-item" type="button" aria-label="Search" title="Search" aria-haspopup="dialog" onClick={openHistory}>
-              <Icon name="search" />
+            <button className="sidebar-nav-item search-star-trigger" type="button" aria-label="Search" title="Search" aria-haspopup="dialog" onClick={openHistory}>
               <span>Search</span>
             </button>
-            <button className={`sidebar-nav-item ${page === "kb" ? "active" : ""}`} aria-label="Paper Library" title="Paper Library" onClick={() => navigate("kb")} aria-current={page === "kb" ? "page" : undefined}>
+            <button className={`sidebar-nav-item ${page === "kb" ? "active" : ""}`} aria-label="Library" title="Library" onClick={() => navigate("kb")} aria-current={page === "kb" ? "page" : undefined}>
               <Icon name="layers" />
-              <span>Paper Library</span>
+              <span>Library</span>
             </button>
             <details className="sidebar-recents">
               <summary className="sidebar-nav-item">
@@ -528,8 +546,7 @@ export default function App() {
               importLimit={features.import_limit} researchEnabled={researchEnabled} />}
           onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
         />}
-        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)}
-          onUnbookmark={clearBookmark} importsEnabled={features.imports_enabled} />}
+        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)} onUnbookmark={clearBookmark} />}
       </main>
       <ChatHistory dialogRef={historyRef} threads={recentThreads} status={historyStatus} chatId={chatId} onOpen={openChat} onAction={handleThreadAction} />
       <ChatShareDialog dialogRef={shareRef} />

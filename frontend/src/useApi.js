@@ -50,6 +50,7 @@ export default function useApi() {
     if (onDelta && response.headers.get("content-type")?.includes(CHAT_STREAM_TYPE)) {
       return readChatStream(response, onDelta);
     }
+    if (headers.get("Accept") === "application/pdf") return response.blob();
     return response.json();
   }, [getToken]);
 }

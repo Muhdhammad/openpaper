@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from itertools import zip_longest
 import re
 from time import monotonic, sleep
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 from redis.exceptions import RedisError
@@ -16,7 +16,7 @@ from src.discovery.arxiv import ArxivClient, ArxivError
 GRAPH = "https://api.semanticscholar.org/graph/v1/paper"
 OPENALEX_WORKS = "https://api.openalex.org/works"
 ARXIV_DOI = "https://doi.org/10.48550/arxiv."
-FIELDS = "paperId,title,abstract,authors,year,externalIds,citationCount"
+FIELDS = "paperId,title,abstract,authors,year,externalIds,citationCount,venue"
 SCHOLAR_ID = re.compile(r"[a-f0-9]{40}", re.I)
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z][\w.-]*/\d{7})(?:v[1-9]\d*)?", re.I)
 
@@ -75,6 +75,20 @@ class PaperDiscovery:
     def close(self):
         self.http.close()
         self.arxiv.close()
+
+    def references_for(self, arxiv_id, abstract_url):
+        scholar_id, linked_arxiv = _web_ids(abstract_url) if abstract_url else (None, None)
+        base = _arxiv_base(arxiv_id) or linked_arxiv
+        identifier = scholar_id or (f"ARXIV:{base}" if base else None)
+        if identifier is None:
+            return None
+        data = self._graph(f"/{quote(identifier, safe='')}/references", params={"fields": "paperId,title,year", "limit": 20})
+        return [
+            {"title": paper["title"], "year": paper.get("year"),
+             "url": f"https://www.semanticscholar.org/paper/{paper['paperId']}"
+                    if SCHOLAR_ID.fullmatch(paper.get("paperId") or "") else None}
+            for row in data.get("data", []) if (paper := row.get("citedPaper")) and paper.get("title")
+        ]
 
     def _json(self, method, url, **kwargs):
         with self.http.request(method, url, timeout=(3, 6), allow_redirects=False, **kwargs) as reply:
@@ -167,6 +181,12 @@ class PaperDiscovery:
                         "authors": [a["name"][:200] for a in (paper.get("authors") or [])[:100] if a.get("name")],
                         "arxiv_base": _arxiv_base((paper.get("externalIds") or {}).get("ArXiv")),
                         "year": year, "origins": []}
+                venue = paper.get("venue")
+                if isinstance(venue, str) and venue.strip() and not by_scholar[sid].get("venue"):
+                    by_scholar[sid]["venue"] = venue.strip()[:500]
+                doi = (paper.get("externalIds") or {}).get("DOI")
+                if isinstance(doi, str) and re.fullmatch(r"10\.\d{4,9}/\S{1,200}", doi):
+                    by_scholar[sid].setdefault("doi", doi)
                 count = paper.get("citationCount")
                 if by_scholar[sid].get("citations") is None and type(count) is int and count >= 0:
                     by_scholar[sid].update(citations=count, citation_source="Semantic Scholar")
