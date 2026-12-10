@@ -50,6 +50,8 @@ class EvidenceAssessment(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     adequate: bool
+    claim_review: Literal["supported", "unsupported", "not_applicable"] | None = None
+    verified_citation_ids: list[Annotated[int, Field(strict=True, ge=1)]] = Field(default_factory=list, max_length=60)
     gaps: list[str] = Field(default_factory=list, max_length=5)
     revised_question: str = Field(default="", max_length=12000)
     focus_document_ids: list[UUID] = Field(default_factory=list, max_length=100)

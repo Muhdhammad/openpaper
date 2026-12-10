@@ -270,6 +270,8 @@ def _reserve_imports(db, owner_id, candidates):
         elif imported.status == "ready" and imported.document_id:
             previous_paper = db.get(Paper, imported.document_id)
             if previous_paper and previous_paper.status == "deleted":
+                if previous_paper.deleted_at is not None:
+                    raise HTTPException(409, "This paper is in Trash. Restore it or delete it permanently first.")
                 if active >= CONFIG.INGESTION_MAX_PENDING_PER_USER:
                     raise HTTPException(429, "Too many papers are waiting to import")
                 imported.status, imported.attempts, imported.dispatched_at = "queued", 0, None
@@ -410,7 +412,8 @@ def library_cards(db, owner_id):
             pending.append({**card, "id": imported.id})
     owned_cards = {}
     for paper in documents:
-        card = {**paper_payload(paper), "document_id": paper.id, **document_imports.get(paper.id, {})}
+        card = {**paper_payload(paper), "document_id": paper.id, **document_imports.get(paper.id, {}),
+                **(paper.bibliographic_metadata or {})}
         card["bookmark_id"] = card.get("bookmark_id") or document_bookmarks.get(paper.id)
         owned_cards[paper.id] = card
     cards = pending + list(owned_cards.values())
@@ -421,7 +424,13 @@ def library_cards(db, owner_id):
             if card is None:
                 continue
         else:
-            card = {**bookmark.paper_metadata, **_import_progress(*imports.get(bookmark.import_id, (None, None, None)))}
+            import_row = imports.get(bookmark.import_id, (None, None, None))
+            document = import_row[2]
+            if document and document.status == "deleted":
+                continue
+            card = {**bookmark.paper_metadata, **_import_progress(*import_row)}
+            if document and document.id in owned_cards:
+                card.update(document.bibliographic_metadata or {})
             card["created_at"] = owned_cards.get(card["document_id"], {}).get("created_at")
         saved.append({**card, "id": bookmark.id, "bookmark_id": bookmark.id, "saved_at": bookmark.created_at.isoformat()})
     return {"papers": cards, "saved": saved}

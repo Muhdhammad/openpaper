@@ -15,7 +15,7 @@ import { uploadPaper } from "./uploadPaper";
 import useApi from "./useApi";
 
 /** Display durable private papers/jobs; reloading does not lose processing state. */
-export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperUrl, onViewPaper }) {
+export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperUrl, onViewPaper, libraryRevision }) {
   const api = useApi();
   const [documents, setDocuments] = useState([]);
   const [saved, setSaved] = useState([]);
@@ -49,7 +49,7 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
     }
     refresh();
     return () => { live = false; controller.abort(); clearTimeout(timer); };
-  }, [api, refreshVersion]);
+  }, [api, refreshVersion, libraryRevision]);
 
   const search = query.trim().toLowerCase();
   const readyCount = documents.filter((paper) => paper.status === "ready").length;
@@ -67,6 +67,7 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
 
   function paperRemoved(paper) {
     setDocuments((current) => current.filter((row) => row.document_id !== paper.document_id));
+    setSaved((current) => current.filter((row) => row.document_id !== paper.document_id));
     setRefreshVersion((value) => value + 1);
   }
 
@@ -119,6 +120,7 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
             <LibraryEmptyState searching={Boolean(search)} saved={section === "saved"} />
           ) : visiblePapers.map((paper) => <LibraryPaperRow key={paper.id} paper={paper} saved={section === "saved"}
             href={paperUrl(paper.id)} onView={onViewPaper} onBookmark={bookmarkChanged} onRemoved={paperRemoved}
+            onMetadataFilled={() => setRefreshVersion((value) => value + 1)}
             onFeedback={(text, error = false) => setActionFeedback({ text, error })} />)}
         </div>
       </section>
@@ -126,7 +128,7 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
   );
 }
 
-function LibraryPaperRow({ paper, saved, href, onView, onBookmark, onRemoved, onFeedback }) {
+function LibraryPaperRow({ paper, saved, href, onView, onBookmark, onRemoved, onMetadataFilled, onFeedback }) {
   const title = paperTitle(paper);
 
   return (
@@ -134,7 +136,7 @@ function LibraryPaperRow({ paper, saved, href, onView, onBookmark, onRemoved, on
       <Icon name="document" size={21} />
       <LibraryPaperText paper={paper} title={title} heading />
       <LibraryPaperMenu paper={paper} title={title} saved={saved} href={href} onView={onView} onBookmark={onBookmark}
-        onRemoved={onRemoved} onFeedback={onFeedback} />
+        onRemoved={onRemoved} onMetadataFilled={onMetadataFilled} onFeedback={onFeedback} />
     </article>
   );
 }

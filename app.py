@@ -24,14 +24,17 @@ from starlette.concurrency import run_in_threadpool
 from src.core.auth import Principal, current_principal
 from src.core.config import CONFIG
 from src.providers.llm import agent_configured
-from src.conversations import chat_payload, finish_turn, messages_payload, owned_chat, reserve_turn
+from src.conversations import chat_payload, finish_turn, messages_payload, owned_chat, reserve_turn, scoped_history
+from src.retrieval.guardrails import DocumentScopeError, public_sources
 from src.core.database import session_factory as default_session_factory
-from src.workers.jobs import ACTIVE, aware, ensure_user, job_payload, paper_payload, publish_job, reserve_upload
-from src.core.models import Chat, IngestionJob, Message, Paper, User, utc_now
+from src.workers.jobs import aware, ensure_user, job_payload, paper_payload, publish_job, reserve_upload
+from src.workers.trash import move_to_trash, purge_paper, restore_paper, trash_contents
+from src.core.models import Chat, IngestionJob, Message, Paper, utc_now
 from src.agent.service import ResearchService, owned_run, run_payload
 from src.core.models import PaperBookmark, ResearchRun, PublicationImport, PublicationCandidate
 from src.discovery.publications import approved_scope, bookmark_candidate, bookmark_library_paper, disclose_scope, library_cards, owned_library_card
 from src.discovery.paper_search import PaperDiscovery
+from src.discovery.metadata import lookup_metadata
 from src.workers.acquisition import publish_import
 
 logger = logging.getLogger(__name__)
@@ -189,7 +192,10 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
                 required = {"users", "chats", "research_runs", "research_tool_calls", "publication_candidates", "publication_imports"}
                 if not required.issubset(schema.get_table_names()) or "scholar_id" not in {
                     column["name"] for column in schema.get_columns("publication_candidates")
-                } or not {"starred", "title_edited"}.issubset(column["name"] for column in schema.get_columns("chats")):
+                } or not {"starred", "title_edited"}.issubset(column["name"] for column in schema.get_columns("chats")) or \
+                    not {"bibliographic_metadata", "deleted_at", "trash_previous_status"}.issubset(
+                        column["name"] for column in schema.get_columns("documents")
+                    ):
                     raise RuntimeError("Apply migrations with python -m src.agent.checkpoints before starting the API")
         application.state.services = services if services is not None else build_services()
         application.state.publish = publisher or publish_job
@@ -243,6 +249,47 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
         bookmark_id = bookmark_library_paper(db, identity.user_id, str(paper_id))
         db.commit()
         return {"id": bookmark_id}
+
+    @application.post("/paper-library/{paper_id}/metadata")
+    def fill_library_metadata(paper_id: UUID, identity: Identity, db: Db):
+        """Resolve only missing metadata for a ready, owned PDF."""
+        owner_id = identity.user_id
+        statement = select(Paper).where(Paper.id == str(paper_id), Paper.owner_id == owner_id,
+            Paper.collection == CONFIG.QDRANT_COLLECTION, Paper.status != "deleted")
+        paper = db.scalar(statement)
+        if paper is None:
+            raise HTTPException(404, "Paper not found")
+        if paper.status != "ready":
+            raise HTTPException(409, "Wait until the paper is ready to fill metadata")
+        card = owned_library_card(db, owner_id, paper.id)
+        index_id = paper.index_document_id
+        job = db.scalar(select(IngestionJob).where(IngestionJob.document_id == paper.id,
+            IngestionJob.owner_id == owner_id, IngestionJob.index_document_id == index_id,
+            IngestionJob.status == "complete").order_by(IngestionJob.created_at.desc()).limit(1))
+        pdf_path, artifacts = (job.pdf_path, (job.result or {}).get("artifacts", {})) if job else (None, {})
+        db.rollback()  # Do not hold a database transaction open during third-party requests.
+        match = lookup_metadata(card, owner_id, pdf_path, artifacts)
+        if not match:
+            return {"status": "no_match"}
+
+        paper = db.scalar(statement.with_for_update().execution_options(populate_existing=True))
+        if paper is None or paper.status != "ready" or paper.index_document_id != index_id:
+            raise HTTPException(409, "The paper changed during lookup; try again")
+        card = owned_library_card(db, owner_id, paper.id)
+        changes = {
+            field: value for field, value in match.items()
+            if field not in {"citation_source", "metadata_sources"}
+            and (card.get(field) in (None, "", []) or field == "title" and card.get("title") == card.get("arxiv_id"))
+        }
+        if not changes:
+            return {"status": "unchanged"}
+        if "citation_count" in changes and match.get("citation_source"):
+            changes["citation_source"] = match["citation_source"]
+        fields = dict(paper.bibliographic_metadata or {})
+        fields["metadata_sources"] = list(dict.fromkeys(fields.get("metadata_sources", []) + match.get("metadata_sources", [])))
+        paper.bibliographic_metadata = {**fields, **changes}
+        db.commit()
+        return {"status": "updated"}
 
     @application.get("/paper-library/{paper_id}/references")
     def paper_references(paper_id: UUID, identity: Identity, db: Db):
@@ -352,31 +399,23 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
         return job_payload(*row)
 
     @application.delete("/documents/{document_id}")
-    def delete_document(document_id: UUID, request: Request, identity: Identity, db: Db):
-        """Delete only an owned document's known generations, never a filename match."""
-        db.scalar(select(User).where(User.id == identity.user_id).with_for_update())
-        paper = db.scalar(select(Paper).where(Paper.id == str(document_id), Paper.owner_id == identity.user_id, Paper.collection == CONFIG.QDRANT_COLLECTION).with_for_update())
-        if paper is None or paper.status == "deleted":
-            raise HTTPException(404, "Document not found")
-        active = db.scalar(select(IngestionJob.id).where(IngestionJob.document_id == paper.id, IngestionJob.status.in_(ACTIVE)))
-        if active:
-            raise HTTPException(409, "Wait for this paper's ingestion to finish before deleting it")
-        generations = db.scalars(select(IngestionJob.index_document_id).where(IngestionJob.document_id == paper.id)).all()
-        try:
-            for index_id in set(generations + [paper.index_document_id]):
-                request.app.state.services["index"].delete_by_document_id(index_id)
-        except Exception as exc:
-            # A partially deleted generation must stop appearing as query-ready.
-            # Keep its job IDs so a subsequent DELETE can finish the cleanup.
-            paper.status, paper.expected_chunks = "failed", 0
-            db.commit()
-            logger.exception("Vector cleanup failed for document %s", paper.id)
-            raise HTTPException(503, "Paper cleanup incomplete; retry deletion") from exc
-        paper.status = "deleted"
-        db.execute(delete(PaperBookmark).where(PaperBookmark.owner_id == identity.user_id,
-            PaperBookmark.source_key == f"document:{paper.id}"))
-        db.commit()
-        return {"message": "Paper deleted"}
+    def delete_document(document_id: UUID, identity: Identity, db: Db):
+        move_to_trash(db, identity.user_id, str(document_id))
+        return {"message": "Paper moved to Trash"}
+
+    @application.get("/paper-trash")
+    def paper_trash(identity: Identity, db: Db):
+        return {"papers": trash_contents(db, identity.user_id)}
+
+    @application.post("/paper-trash/{document_id}/restore")
+    def restore_document(document_id: UUID, identity: Identity, db: Db):
+        restore_paper(db, identity.user_id, str(document_id))
+        return {"message": "Paper restored"}
+
+    @application.delete("/paper-trash/{document_id}")
+    def purge_document(document_id: UUID, request: Request, identity: Identity, db: Db):
+        purge_paper(db, request.app.state.services["index"], identity.user_id, str(document_id))
+        return {"message": "Paper permanently deleted"}
 
     @application.get("/chats")
     def chats(identity: Identity, db: Db):
@@ -433,25 +472,36 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
             raise HTTPException(422, "Question cannot be blank")
         papers, scope_report = authorized_papers(db, owner_id, payload, with_report=True)
         index_to_public = {paper.index_document_id: paper.id for paper in papers}
-        chat_id, history, cached = reserve_turn(db, owner_id, str(payload.chat_id) if payload.chat_id else None, str(payload.request_id), payload.query)
+        chat_id, history, cached = reserve_turn(db, owner_id, str(payload.chat_id) if payload.chat_id else None,
+            str(payload.request_id), payload.query, replay_document_ids=index_to_public)
         if cached:
             return cached
 
-        def public_sources(sources):
-            return [{**source, "document_id": index_to_public.get(source.get("document_id"))} for source in sources]
-
         try:
-            options = {"on_delta": on_delta} if on_delta is not None else {}
-            if on_sources is not None:
-                options["on_sources"] = lambda sources: on_sources(public_sources(sources))
+            options = {}
+            if on_delta is not None and on_sources is not None:
+                sources_checked = False
+
+                def send_sources(sources):
+                    nonlocal sources_checked
+                    verified = public_sources(sources, index_to_public)
+                    sources_checked = bool(verified)
+                    on_sources(verified)
+
+                def send_delta(text):
+                    if not sources_checked:
+                        raise DocumentScopeError("Answer stream arrived before authorized sources")
+                    on_delta(text)
+
+                options = {"on_delta": send_delta, "on_sources": send_sources}
             result = request.app.state.services["rag"].generate_response(
                 query=payload.query, top_k=payload.top_k,
-                document_ids=list(index_to_public), chat_history=history, **options,
+                document_ids=list(index_to_public), chat_history=scoped_history(history, index_to_public), **options,
             )
-            result["sources"] = public_sources(result["sources"])
+            result["sources"] = public_sources(result["sources"], index_to_public)
             if scope_report is not None:
                 result = disclose_scope(result, scope_report)
-            finish_turn(db, owner_id, chat_id, str(payload.request_id), result)
+            finish_turn(db, owner_id, chat_id, str(payload.request_id), result, document_ids=index_to_public)
             return {**result, "chat_id": chat_id}
         except HTTPException:
             raise

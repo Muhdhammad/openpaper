@@ -8,6 +8,8 @@ import Icon, { OpenPaperMark } from "./Icons";
 import PublicationPanel from "./PublicationPanel";
 import { pendingPaperStatuses } from "./paperStatus";
 import ChatThreadActions, { ChatChangeDialog, ChatShareDialog } from "./ChatThreadActions";
+import DeleteConfirmation from "./DeleteConfirmation";
+import PaperTrash, { SidebarMore } from "./PaperTrash";
 import "./Workspace.css";
 
 const historyDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
@@ -38,6 +40,8 @@ function updateRun(runs, updated) {
 }
 
 export default function App() {
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [libraryRevision, setLibraryRevision] = useState(0);
   const api = useApi();
   const clerk = useClerk();
   const { user } = useUser();
@@ -524,9 +528,10 @@ export default function App() {
               <kbd className="sidebar-shortcut" aria-hidden="true">Ctrl + K</kbd>
             </button>
             <button className={`sidebar-nav-item ${page !== "chat" ? "active" : ""}`} aria-label="Library" title="Library" onClick={() => navigate("kb")} aria-current={page !== "chat" ? "page" : undefined}>
-              <Icon name="layers" />
+              <Icon name="library" size={18} />
               <span>Library</span>
             </button>
+            <SidebarMore onOpenTrash={() => setTrashOpen(true)} />
             <details className="sidebar-recents">
               <summary className="sidebar-nav-item">
                 <span>Recents</span>
@@ -590,7 +595,7 @@ export default function App() {
               importLimit={features.import_limit} researchEnabled={researchEnabled} />}
           onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
         />}
-        {page === "kb" && <KnowledgeBase onMenu={() => setMobileSidebarOpen(true)} onBookmark={rememberLibraryBookmark} onUnbookmark={clearBookmark}
+        {page === "kb" && <KnowledgeBase libraryRevision={libraryRevision} onMenu={() => setMobileSidebarOpen(true)} onBookmark={rememberLibraryBookmark} onUnbookmark={clearBookmark}
           paperUrl={(id) => workspaceUrl("paper", id).href} onViewPaper={(id) => navigate("paper", id)} />}
         {page === "paper" && <LibraryPaperPage key={paperId} paperId={paperId} onBack={() => navigate("kb")}
           onChat={(paper, title) => {
@@ -600,7 +605,14 @@ export default function App() {
       </main>
       <ChatHistory dialogRef={historyRef} threads={recentThreads} status={historyStatus} chatId={chatId} onOpen={openChat} onAction={handleThreadAction} />
       <ChatShareDialog dialogRef={shareRef} />
-      {threadAction && <ChatChangeDialog {...threadAction} onClose={() => setThreadAction(null)} onConfirm={confirmThreadAction} />}
+      {threadAction?.action === "rename" && <ChatChangeDialog thread={threadAction.thread}
+        onClose={() => setThreadAction(null)} onConfirm={confirmThreadAction} />}
+      {threadAction?.action === "delete" && <DeleteConfirmation title={`Delete “${threadAction.thread.title}”?`}
+        description="This chat and its messages will be permanently deleted."
+        onClose={() => setThreadAction(null)}
+        onConfirm={() => confirmThreadAction("delete", threadAction.thread.id)} />}
+      {trashOpen && <PaperTrash onClose={() => setTrashOpen(false)}
+        onRestored={() => setLibraryRevision((value) => value + 1)} />}
     </div>
   );
 }

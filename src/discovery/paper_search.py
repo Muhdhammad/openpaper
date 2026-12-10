@@ -138,13 +138,15 @@ class PaperDiscovery:
             params["api_key"] = CONFIG.OPENALEX_API_KEY.strip()
         return self._json("GET", OPENALEX_WORKS, params=params)["results"]
 
-    def _openalex_search(self, query, low, high, limit):
+    def _openalex_search(self, query, low, high, limit, *, doi=None):
         dates = [value for value in (
             f"from_publication_date:{low}-01-01" if low else None,
             f"to_publication_date:{high}-12-31" if high else None,
         ) if value]
-        params = {"filter": ",".join(dates)} if dates else {}
-        works = self._openalex(search=query, per_page=limit, **params)
+        params = {"filter": f"doi:https://doi.org/{doi}"} if doi else {"search": query}
+        if dates and not doi:
+            params["filter"] = ",".join(dates)
+        works = self._openalex(per_page=limit, **params)
         papers = []
         for work in works:
             location = work.get("primary_location") or {}
@@ -171,17 +173,25 @@ class PaperDiscovery:
             })
         return papers
 
-    def _crossref_search(self, query, low, high, limit):
-        params = {"query.bibliographic": query, "rows": limit}
+    def _crossref_search(self, query, low, high, limit, *, doi=None):
+        params = {} if doi else {"query.bibliographic": query, "rows": limit}
         dates = [value for value in (
             f"from-pub-date:{low}-01-01" if low else None,
             f"until-pub-date:{high}-12-31" if high else None,
         ) if value]
-        if dates:
+        if dates and not doi:
             params["filter"] = ",".join(dates)
         if CONFIG.CROSSREF_MAILTO:
             params["mailto"] = CONFIG.CROSSREF_MAILTO.strip()
-        works = self._json("GET", CROSSREF_WORKS, params=params)["message"]["items"]
+        if doi:
+            try:
+                works = [self._json("GET", f"{CROSSREF_WORKS}/{quote(doi, safe='')}", params=params)["message"]]
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    raise
+                works = []
+        else:
+            works = self._json("GET", CROSSREF_WORKS, params=params)["message"]["items"]
         papers = []
         for work in works:
             dates = (work.get("published") or work.get("issued") or {}).get("date-parts") or [[]]
@@ -195,8 +205,20 @@ class PaperDiscovery:
                 "externalIds": {"DOI": doi, "ArXiv": doi.removeprefix("10.48550/arxiv.")
                                 if doi and doi.startswith("10.48550/arxiv.") else None},
                 "venue": next(iter(work.get("container-title") or []), None) or work.get("publisher"),
+                "publisher": work.get("publisher"),
             })
         return papers
+
+    def bibliographic_scholar(self, title, doi=None, arxiv=None):
+        identifier = f"DOI:{doi}" if doi else f"ARXIV:{arxiv}" if arxiv else None
+        if identifier:
+            try:
+                return [self._graph(f"/{quote(identifier, safe='')}")]
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    raise
+                return []
+        return self._graph("/search", params={"query": title, "limit": 5})["data"]
 
     def _web_candidates(self, keywords, result):
         web_arxiv, web_ids, titles = [], [], []

@@ -17,7 +17,8 @@ from src.agent.workflows import PublicationWorkflow
 from src.agent.graph import build_graph
 from src.agent.errors import StopResearch
 from src.core.config import CONFIG
-from src.conversations import finish_turn, reserve_turn
+from src.conversations import finish_turn, reserve_turn, scoped_history
+from src.retrieval.guardrails import public_sources
 from src.core.database import advisory_lock
 from src.providers.llm import agent_configured, controller as configured_controller, provider_error_message
 from src.workers.jobs import aware
@@ -88,7 +89,8 @@ class ResearchService(PublicationWorkflow):
             workflow = "discover" if discovery_request and not local_request and payload.document_ids is None and not payload.publication_run_id else "library"
         if workflow == "discover" and not CONFIG.ARXIV_DISCOVERY_ENABLED:
             raise HTTPException(503, "Paper discovery is disabled")
-        state = {"evidence_check": bool(CONFIG.EVIDENCE_REFINEMENT_ENABLED), "agent_provider": CONFIG.AGENT_PROVIDER}
+        state = {"evidence_check": bool(CONFIG.EVIDENCE_REFINEMENT_ENABLED), "agent_provider": CONFIG.AGENT_PROVIDER,
+                 "scoped_history": True}
         if workflow == "discover":
             try:
                 state["filters"] = year_filters(payload.query, getattr(payload, "start_year", None), getattr(payload, "end_year", None))
@@ -297,8 +299,9 @@ class ResearchService(PublicationWorkflow):
                         output = {"error": "Requested paper IDs are outside this run's selected ready scope."}
                     else:
                         options = {"include_evidence": True} if run.flow_state.get("evidence_check") else {}
+                        generation_ids = [run.document_scope[key] for key in sorted(selected)]
                         result = self.rag.generate_response(query=arguments.question, top_k=arguments.top_k,
-                            document_ids=[run.document_scope[key] for key in sorted(selected)], chat_history=run.history, **options)
+                            document_ids=generation_ids, chat_history=scoped_history(run.history, generation_ids), **options)
                         mapping = {value: key for key, value in run.document_scope.items() if key in selected}
                         output = self.map_result(result, mapping, evidence=bool(options))
         except (ValidationError, ValueError):
@@ -316,15 +319,11 @@ class ResearchService(PublicationWorkflow):
     @staticmethod
     def map_result(result, mapping, *, evidence=False):
         """Map sources and private evidence to public IDs only after scope checks."""
-        sources = result.get("sources", [])
-        if any(source.get("document_id") not in mapping for source in sources):
-            raise ValueError("RAG returned sources outside the authorized scope")
-        output = {"answer": result["answer"], "sources": [{**source, "document_id": mapping[source["document_id"]]} for source in sources]}
+        output = {"answer": result["answer"], "sources": public_sources(result.get("sources", []), mapping)}
         if evidence:
             entries = result.get("evidence", [])
-            if any(item["source"].get("document_id") not in mapping for item in entries):
-                raise ValueError("RAG evidence is outside the authorized scope")
-            output["evidence"] = [{"source": {**item["source"], "document_id": mapping[item["source"]["document_id"]]}, "text": item.get("text", "")} for item in entries]
+            mapped = public_sources([item["source"] for item in entries], mapping)
+            output["evidence"] = [{"source": source, "text": item.get("text", "")} for source, item in zip(mapped, entries)]
         return output
 
     def pause(self, owner_id, run_id, kind, elapsed_ms):
@@ -386,7 +385,8 @@ class ResearchService(PublicationWorkflow):
                         message_row.status = "failed"
                 db.commit()
             elif chat is not None and chat.pending_request_id == run.request_id:
-                finish_turn(db, owner_id, run.chat_id, run.request_id, result if status == "complete" else None)
+                finish_turn(db, owner_id, run.chat_id, run.request_id, result if status == "complete" else None,
+                            document_ids=run.document_scope.values() if run.workflow == "library" else None)
             else:
                 run.status, run.message, run.result = "failed", "This research turn was superseded", None
                 db.commit()
@@ -434,8 +434,11 @@ class ResearchService(PublicationWorkflow):
                     config = {"configurable": {"thread_id": run_id}, "recursion_limit": 2 * (run.model_limit + run.tool_limit) + 20}
                     saved = graph.get_state(config)
                     initial = None
+                    if saved.values and run.workflow == "library" and not run.flow_state.get("scoped_history"):
+                        raise StopResearch("Start a new question to apply the current paper scope to chat history", "failed")
                     if not saved.values:
-                        context = [{"role": "model" if msg["role"] == "assistant" else "user", "parts": [{"text": msg["content"]}]} for msg in run.history]
+                        context = [{"role": "model" if msg["role"] == "assistant" else "user", "parts": [{"text": msg["content"]}]}
+                                   for msg in scoped_history(run.history, run.document_scope.values())]
                         initial = {"run_id": run_id, "document_ids": list(run.document_scope), "deadline": run.deadline.isoformat(),
                             "messages": context + [{"role": "user", "parts": [{"text": run.question}]}], "pending": [], "responses": [], "action_count": 0, "await_ready": run.flow_state.get("needs_ready", False)}
                     elif saved.values.get("run_id") != run_id:

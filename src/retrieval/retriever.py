@@ -8,6 +8,7 @@ import requests
 
 from src.core.config import CONFIG
 from src.indexing.embedding import Embedding, SparseEmbedding
+from src.retrieval.guardrails import require_document_scope
 from src.retrieval.vectordb import QdrantVDB
 
 
@@ -107,6 +108,7 @@ class Retriever:
         except Exception as exc:
             raise RetrievalError(f"Retrieval failed during {stage} ({type(exc).__name__})") from exc
 
+        require_document_scope(((point.payload or {}).get("document_id") for point in results), document_ids)
         if reranking and results and (CONFIG.JINA_API or "").strip():
             try:
                 results = self.rerank_with_jina(query=query, results=results)

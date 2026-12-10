@@ -67,6 +67,8 @@ def reserve_upload(db, owner_id: str, source_hash: str, pdf_path: Path, file_nam
         Paper.collection == CONFIG.QDRANT_COLLECTION,
     ).with_for_update())
     if paper is not None:
+        if paper.deleted_at is not None:
+            raise HTTPException(409, "This paper is in Trash. Restore it or delete it permanently first.")
         active = db.scalar(select(IngestionJob).where(IngestionJob.document_id == paper.id, IngestionJob.status.in_(ACTIVE)))
         if active:
             db.commit()

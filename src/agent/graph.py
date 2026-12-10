@@ -26,6 +26,7 @@ class ResearchState(TypedDict, total=False):
     candidate_result: dict
     evidence_pass: int
     evidence_gaps: list[str]
+    claim_review_passed: bool
     refine_evidence: bool
     retrieval_revision: str
     focus_ids: list[str]

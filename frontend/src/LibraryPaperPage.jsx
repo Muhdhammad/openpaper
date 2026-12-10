@@ -37,7 +37,7 @@ function PaperDetails({ paper, onChat }) {
   const title = paperTitle(paper);
   const authors = paper.authors ?? [];
   const authorLine = authors.slice(0, 5).join(", ") + (authors.length > 5 ? ` +${authors.length - 5}` : "");
-  const venue = paper.venue || (paper.arxiv_id ? "arXiv" : null);
+  const venue = paper.venue || paper.publisher || (paper.arxiv_id ? "arXiv" : null);
   const date = new Date(paper.first_submitted || "");
   const published = Number.isNaN(date.getTime()) ? paper.year : publicationDate.format(date);
   const source = paperSource(paper);

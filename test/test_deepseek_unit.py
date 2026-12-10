@@ -100,7 +100,8 @@ class DeepSeekAdapterTests(unittest.TestCase):
                 native_messages(messages)
 
     def test_json_review_uses_json_mode_and_local_bounded_schema(self):
-        value = {"adequate": True, "gaps": [], "revised_question": "", "focus_document_ids": []}
+        value = {"adequate": True, "gaps": [], "revised_question": "", "focus_document_ids": [],
+                 "claim_review": "not_applicable", "verified_citation_ids": []}
         with patch("src.providers.deepseek.client", return_value=self.connection(completion(content=json.dumps(value)))):
             result = DeepSeekController().assess("Synthetic evidence", EvidenceAssessment, "deepseek-flash", timeout=2)
         self.assertEqual(result, value)
@@ -245,16 +246,17 @@ class DeepSeekGraphTests(unittest.TestCase):
     def test_deepseek_json_reviews_drive_one_evidence_refinement_in_the_graph(self):
         self.stack.enter_context(patch.object(CONFIG, "EVIDENCE_REFINEMENT_ENABLED", True))
         paper = self.ready_paper()
-        source = {"document_id": paper.index_document_id, "paper": paper.file_name, "chunk_index": 0}
+        source = {"document_id": paper.index_document_id, "paper": paper.file_name, "chunk_index": 0, "citation_id": 1}
         first = {"source": source, "text": "The paper proposes method A."}
-        second = {"source": {**source, "chunk_index": 1}, "text": "Method A reduces latency by 42%."}
+        second = {"source": {**source, "chunk_index": 1, "citation_id": 2}, "text": "Method A reduces latency by 42%."}
         self.rag.generate_response.side_effect = None
         self.rag.generate_response.return_value = {"answer": "The method is A.", "sources": [source], "evidence": [first]}
-        self.rag.refine_response.return_value = {"answer": "Method A reduces latency by 42%.", "sources": [source, second["source"]], "evidence": [first, second]}
+        self.rag.refine_response.return_value = {"answer": "Method A reduces latency by 42% [[cite:2]].", "sources": [source, second["source"]], "evidence": [first, second]}
         self.service.controller = DeepSeekController()
         payloads = iter([completion(calls=[native_call("ask_library", {"question": "What latency reduction is reported?"})]),
             completion(content=json.dumps({"adequate": False, "gaps": ["Missing reduction"], "revised_question": "latency reduction result", "focus_document_ids": [paper.id]})),
-            completion(content=json.dumps({"adequate": True, "gaps": [], "revised_question": "", "focus_document_ids": []}))])
+            completion(content=json.dumps({"adequate": True, "claim_review": "supported", "verified_citation_ids": [2],
+                                           "gaps": [], "revised_question": "", "focus_document_ids": []}))])
 
         def connection(timeout):
             payload = next(payloads)
@@ -267,6 +269,7 @@ class DeepSeekGraphTests(unittest.TestCase):
         self.assertEqual(result["model_calls"], 3)
         self.assertEqual(self.rag.refine_response.call_count, 1)
         self.assertEqual(result["result"]["evidence_gaps"], [])
+        self.assertIn("42%", result["result"]["answer"])
         self.assertTrue(result["result"]["evidence_refined"])
         self.assertNotIn("evidence", result["result"])
 

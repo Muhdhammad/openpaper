@@ -9,6 +9,19 @@ from src.core.config import CONFIG
 from src.workers.jobs import aware, ensure_user
 from src.core.models import Chat, Message, User, utc_now
 
+_HISTORY_SCOPE = "_history_document_generations"
+
+
+def _public_scope(snapshot):
+    return {key: value for key, value in (snapshot or {}).items() if key != _HISTORY_SCOPE}
+
+
+def scoped_history(history, document_ids):
+    """Reuse completed turns only when their entire prior scope is still allowed."""
+    allowed = set(document_ids)
+    return [{"role": turn["role"], "content": turn["content"]} for turn in history
+            if turn.get(_HISTORY_SCOPE) is not None and allowed.issuperset(turn[_HISTORY_SCOPE])]
+
 
 def owned_chat(db, chat_id: str, owner_id: str, *, lock: bool = False) -> Chat:
     """Return only an owned conversation; foreign and absent IDs look identical."""
@@ -29,10 +42,11 @@ def messages_payload(db, chat_id: str) -> list[dict]:
     messages = db.scalars(select(Message).where(Message.chat_id == chat_id).order_by(Message.created_at.desc(), Message.id.desc()).limit(100)).all()
     return [{"id": m.id, "role": m.role, "text": m.content, "sources": m.sources,
              "status": m.status, "request_id": m.request_id, "created_at": aware(m.created_at).isoformat(),
-             **({"scope": m.context_snapshot} if m.context_snapshot else {})} for m in reversed(messages)]
+             **({"scope": scope} if (scope := _public_scope(m.context_snapshot)) else {})} for m in reversed(messages)]
 
 
-def reserve_turn(db, owner_id: str, chat_id: str | None, request_id: str, question: str, *, commit: bool = True):
+def reserve_turn(db, owner_id: str, chat_id: str | None, request_id: str, question: str, *,
+                 commit: bool = True, replay_document_ids=None):
     """Reserve one turn; graph callers can commit it atomically with a new run."""
     ensure_user(db, owner_id)
     user = db.scalar(select(User).where(User.id == owner_id).with_for_update())
@@ -47,9 +61,12 @@ def reserve_turn(db, owner_id: str, chat_id: str | None, request_id: str, questi
     if current and current.content != question:
         raise HTTPException(409, "This request ID was already used for a different question")
     if previous:
+        scope = (previous.context_snapshot or {}).get(_HISTORY_SCOPE)
+        if replay_document_ids is not None and (scope is None or not set(replay_document_ids).issuperset(scope)):
+            raise HTTPException(409, "This saved response has a different or unknown paper scope; start a new turn")
         db.commit()
         return chat.id, [], {"answer": previous.content, "sources": previous.sources, "chat_id": chat.id,
-                             **({"scope": previous.context_snapshot} if previous.context_snapshot else {})}
+                             **({"scope": public} if (public := _public_scope(previous.context_snapshot)) else {})}
     if user.query_window_start is None or aware(user.query_window_start) <= utc_now() - timedelta(minutes=1):
         user.query_window_start, user.query_count = utc_now(), 0
     if user.query_count >= CONFIG.QUERY_LIMIT_PER_MINUTE:
@@ -61,7 +78,10 @@ def reserve_turn(db, owner_id: str, chat_id: str | None, request_id: str, questi
         if unfinished:
             unfinished.status = "failed"
     history = db.scalars(select(Message).where(Message.chat_id == chat.id, Message.status == "complete").order_by(Message.created_at.desc(), Message.id.desc()).limit(6)).all()
-    context = [{"role": message.role, "content": message.content} for message in reversed(history)]
+    turn_scopes = {message.request_id: (message.context_snapshot or {}).get(_HISTORY_SCOPE)
+                   for message in history if message.role == "assistant"}
+    context = [{"role": message.role, "content": message.content, _HISTORY_SCOPE: turn_scopes.get(message.request_id)}
+               for message in reversed(history)]
     if current:
         current.status = "pending"
     else:
@@ -79,7 +99,7 @@ def reserve_turn(db, owner_id: str, chat_id: str | None, request_id: str, questi
     return chat.id, context, None
 
 
-def finish_turn(db, owner_id: str, chat_id: str, request_id: str, result: dict | None):
+def finish_turn(db, owner_id: str, chat_id: str, request_id: str, result: dict | None, *, document_ids=None):
     """Publish only the still-reserved answer; recover cleanly from failed calls."""
     chat = owned_chat(db, chat_id, owner_id, lock=True)
     if chat.pending_request_id != request_id:
@@ -87,6 +107,10 @@ def finish_turn(db, owner_id: str, chat_id: str, request_id: str, result: dict |
     message = db.scalar(select(Message).where(Message.chat_id == chat.id, Message.request_id == request_id, Message.role == "user"))
     message.status = "complete" if result is not None else "failed"
     if result is not None:
-        db.add(Message(chat_id=chat.id, request_id=request_id, role="assistant", content=result["answer"], sources=result["sources"], context_snapshot=result.get("scope", {})))
+        scope = dict(result.get("scope") or {})
+        if document_ids is not None:
+            scope[_HISTORY_SCOPE] = sorted(document_ids)
+        db.add(Message(chat_id=chat.id, request_id=request_id, role="assistant", content=result["answer"],
+                       sources=result["sources"], context_snapshot=scope))
     chat.pending_request_id, chat.pending_until, chat.updated_at = None, None, utc_now()
     db.commit()

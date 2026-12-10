@@ -122,13 +122,12 @@ export function ChatShareDialog({ dialogRef }) {
   );
 }
 
-export function ChatChangeDialog({ action, thread, onClose, onConfirm }) {
+export function ChatChangeDialog({ thread, onClose, onConfirm }) {
   const dialogRef = useRef(null);
   const titleId = useId();
   const [title, setTitle] = useState(thread.title);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const renaming = action === "rename";
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -137,11 +136,11 @@ export function ChatChangeDialog({ action, thread, onClose, onConfirm }) {
 
   async function submit(event) {
     event.preventDefault();
-    if (busy || (renaming && !title.trim())) return;
+    if (busy || !title.trim()) return;
     setBusy(true);
     setError("");
     try {
-      await onConfirm(action, thread.id, title.trim());
+      await onConfirm("rename", thread.id, title.trim());
       dialogRef.current.close();
     } catch (failure) {
       setError(failure.message);
@@ -154,15 +153,13 @@ export function ChatChangeDialog({ action, thread, onClose, onConfirm }) {
     <dialog className="chat-edit-dialog" ref={dialogRef} aria-labelledby={titleId} onClose={onClose}
       onCancel={(event) => { if (busy) event.preventDefault(); }}>
       <form onSubmit={submit}>
-        <h2 id={titleId}>{renaming ? "Rename conversation" : "Delete conversation?"}</h2>
-        {renaming ? (
-          <input type="text" value={title} onChange={(event) => setTitle(event.target.value)}
-            maxLength={120} aria-label="Conversation title" required autoFocus disabled={busy} />
-        ) : <p>This permanently deletes “{thread.title}”.</p>}
+        <h2 id={titleId}>Rename conversation</h2>
+        <input type="text" value={title} onChange={(event) => setTitle(event.target.value)}
+          maxLength={120} aria-label="Conversation title" required autoFocus disabled={busy} />
         {error && <p className="chat-edit-error" role="alert">{error}</p>}
         <div className="chat-edit-actions">
           <button type="button" onClick={() => dialogRef.current.close()} disabled={busy}>Cancel</button>
-          <button type="submit" data-action={action} disabled={busy || (renaming && !title.trim())}>{renaming ? "Save" : "Delete"}</button>
+          <button type="submit" disabled={busy || !title.trim()}>Save</button>
         </div>
       </form>
     </dialog>

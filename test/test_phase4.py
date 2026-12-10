@@ -374,6 +374,28 @@ class PublicationFlowTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.rag.refine_response.assert_not_called()
 
+    def test_claim_with_unverified_citation_is_withheld_even_after_refinement(self):
+        self.stack.enter_context(patch.object(CONFIG, "EVIDENCE_REFINEMENT_ENABLED", True))
+        paper = self.ready_paper()
+        source = {"paper": paper.file_name, "document_id": paper.index_document_id, "chunk_index": 0, "citation_id": 1}
+        draft = {"answer": "Latency dropped by 99% [[cite:1]].", "sources": [source],
+                 "evidence": [{"source": source, "text": "Latency dropped by 12%."}]}
+        self.rag.generate_response.side_effect = None
+        self.rag.generate_response.return_value = draft
+        self.rag.refine_response.return_value = draft
+        self.controller.decide.return_value = fixtures.decision()
+        self.controller.assess.side_effect = None
+        self.controller.assess.return_value = {
+            "adequate": True, "claim_review": "supported", "verified_citation_ids": [99],
+        }
+
+        created = self.client.post("/research-runs", headers=self.headers(), json={"query": "How much did latency fall?"}).json()
+        result = self.client.post(f"/research-runs/{created['id']}/resume", headers=self.headers()).json()
+        self.assertEqual(result["status"], "complete")
+        self.assertNotIn("99%", result["result"]["answer"])
+        self.assertIn("verified evidence", result["result"]["answer"])
+        self.rag.refine_response.assert_called_once()
+
     def test_smaller_review_budget_does_not_repeat_a_resolved_missing_paper_gap(self):
         self.stack.enter_context(patch.multiple(CONFIG, EVIDENCE_REFINEMENT_ENABLED=True, AGENT_MAX_MODEL_CALLS=2))
         first, second = self.ready_paper(name="a.pdf"), self.ready_paper(name="b.pdf")

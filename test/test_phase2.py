@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import ExitStack, nullcontext
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -145,6 +145,35 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(response.headers["cache-control"], "private, no-store")
         self.assertEqual(self.client.get(references_url, headers=self.headers()).json(), {"references": None})
 
+    def test_fill_metadata_updates_owned_paper_saved_copy_and_detail_without_overwriting(self):
+        paper = self.ready_paper(name="Paper about research.pdf")
+        headers = self.headers()
+        with self.factory.begin() as db:
+            db.get(Paper, paper.id).bibliographic_metadata = {"citation_count": 0, "citation_source": "OpenAlex"}
+        saved = self.client.put(f"/paper-library/{paper.id}/bookmark", headers=headers).json()["id"]
+        path = f"/paper-library/{paper.id}/metadata"
+        match = {"title": "Paper about research", "publisher": "Example Press", "year": 2024,
+                 "citation_count": 37, "citation_source": "Crossref", "metadata_sources": ["Crossref"]}
+        with patch("app.lookup_metadata", return_value=match) as lookup:
+            self.assertEqual(self.client.post(path, headers=self.headers("user_bob")).status_code, 404)
+            lookup.assert_not_called()
+            self.assertEqual(self.client.post(path, headers=headers).json(), {"status": "updated"})
+            self.assertEqual(self.client.post(path, headers=headers).json(), {"status": "unchanged"})
+        library = self.client.get("/paper-library", headers=headers).json()
+        cards = [library["papers"][0], library["saved"][0],
+                 self.client.get(f"/paper-library/{saved}", headers=headers).json()]
+        for card in cards:
+            self.assertEqual((card["title"], card["year"], card["publisher"]), ("Paper about research", 2024, "Example Press"))
+            self.assertEqual((card["citation_count"], card["citation_source"]), (0, "OpenAlex"))
+
+    def test_fill_metadata_reports_no_match_without_storing_fields(self):
+        paper = self.ready_paper()
+        with patch("app.lookup_metadata", return_value={}):
+            response = self.client.post(f"/paper-library/{paper.id}/metadata", headers=self.headers())
+        self.assertEqual(response.json(), {"status": "no_match"})
+        with self.factory() as db:
+            self.assertIsNone(db.get(Paper, paper.id).bibliographic_metadata)
+
     def test_library_detail_and_bookmarks_are_owned_and_removing_save_keeps_pdf(self):
         paper_id = self.upload().json()["document_id"]
         detail_url = f"/paper-library/{paper_id}"
@@ -229,6 +258,32 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(self.client.get(f"/chats/{chat}", headers=self.headers("user_bob")).status_code, 404)
         self.assertEqual(self.client.delete(f"/chats/{chat}", headers=self.headers("user_bob")).status_code, 404)
 
+    def test_narrower_selection_excludes_old_turns_and_rejects_old_replay(self):
+        first, second = self.ready_paper(name="first.pdf"), self.ready_paper(name="second.pdf")
+        chat = self.client.post("/chats", headers=self.headers(), json={}).json()["id"]
+        original = {"query": "What did the first paper find?", "chat_id": chat, "request_id": str(uuid4()),
+                    "document_ids": [first.id]}
+        self.assertEqual(self.client.post("/query", headers=self.headers(), json=original).status_code, 200)
+        narrowed = {**original, "document_ids": [second.id]}
+        self.assertEqual(self.client.post("/query", headers=self.headers(), json=narrowed).status_code, 409)
+        self.assertEqual(self.client.post("/query", headers=self.headers(), json={**narrowed, "request_id": str(uuid4())}).status_code, 200)
+        self.assertEqual(self.rag.generate_response.call_args.kwargs["chat_history"], [])
+        saved = self.client.get(f"/chats/{chat}", headers=self.headers())
+        self.assertNotIn(first.index_document_id, saved.text)
+
+    def test_out_of_scope_stream_sources_are_rejected_before_any_delta(self):
+        own, other = self.ready_paper(), self.ready_paper("user_bob")
+        def answer(on_delta, on_sources, **_):
+            on_sources([{"document_id": other.index_document_id, "snippet": "Other evidence"}])
+            on_delta("Other answer")
+
+        self.rag.generate_response.side_effect = answer
+        headers = {**self.headers(), "Accept": CHAT_STREAM_TYPE}
+        with self.assertLogs("app", level="ERROR"):
+            response = self.client.post("/query", headers=headers, json={"query": "Question", "document_ids": [own.id]})
+        self.assertEqual([json.loads(line)["type"] for line in response.text.splitlines()], ["error"])
+        self.assertNotIn("Other evidence", response.text)
+
     def test_chat_metadata_is_owned_and_preserves_an_explicit_title(self):
         headers = self.headers()
         created = self.client.post("/chats", headers=headers, json={"title": "Original title"}).json()
@@ -311,8 +366,10 @@ class Phase2Tests(unittest.TestCase):
 
     def test_interrupted_provider_stream_releases_the_reserved_turn(self):
         chat = self.client.post("/chats", headers=self.headers(), json={}).json()["id"]
+        paper = self.ready_paper()
 
-        def interrupted(on_delta, **_):
+        def interrupted(on_delta, on_sources, **_):
+            on_sources([{"document_id": paper.index_document_id}])
             on_delta("Partial answer")
             raise RuntimeError("provider disconnected")
 
@@ -321,17 +378,30 @@ class Phase2Tests(unittest.TestCase):
         with self.assertLogs("app", level="ERROR"):
             response = self.client.post("/query", headers=headers, json={"query": "Question", "chat_id": chat})
         events = [json.loads(line) for line in response.text.splitlines()]
-        self.assertEqual([event["type"] for event in events], ["delta", "error"])
+        self.assertEqual([event["type"] for event in events], ["sources", "delta", "error"])
         with self.factory() as db:
             self.assertIsNone(db.get(Chat, chat).pending_request_id)
             self.assertEqual(db.scalar(select(Message)).status, "failed")
 
-    def test_deletion_uses_owned_document_id_even_with_duplicate_filenames(self):
+    def test_trash_and_restore_scope_by_owned_id_even_with_duplicate_filenames(self):
         own, foreign = self.ready_paper(), self.ready_paper("user_bob")
-        self.assertEqual(self.client.delete(f"/documents/{foreign.id}", headers=self.headers()).status_code, 404)
+        headers = self.headers()
+        self.assertEqual(self.client.delete(f"/documents/{foreign.id}", headers=headers).status_code, 404)
+        saved = self.client.put(f"/paper-library/{own.id}/bookmark", headers=headers)
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(self.client.delete(f"/documents/{own.id}", headers=headers).status_code, 200)
         self.index.delete_by_document_id.assert_not_called()
-        self.assertEqual(self.client.delete(f"/documents/{own.id}", headers=self.headers()).status_code, 200)
-        self.index.delete_by_document_id.assert_called_once_with(own.index_document_id)
+        self.assertEqual(self.client.get("/paper-library", headers=headers).json(), {"papers": [], "saved": []})
+        rows = self.client.get("/paper-trash", headers=headers).json()["papers"]
+        self.assertEqual([row["id"] for row in rows], [own.id])
+        self.assertEqual(datetime.fromisoformat(rows[0]["expires_at"]) - datetime.fromisoformat(rows[0]["deleted_at"]), timedelta(days=30))
+        self.assertEqual(self.client.get("/paper-trash", headers=self.headers("user_bob")).json()["papers"], [])
+        self.assertEqual(self.client.post(f"/paper-trash/{own.id}/restore", headers=self.headers("user_bob")).status_code, 404)
+        self.assertEqual(self.client.post(f"/paper-trash/{own.id}/restore", headers=headers).status_code, 200)
+        library = self.client.get("/paper-library", headers=headers).json()
+        self.assertEqual(library["papers"][0]["status"], "ready")
+        self.assertEqual(library["saved"][0]["id"], saved.json()["id"])
+        self.index.delete_by_document_id.assert_not_called()
 
     def test_upload_header_size_and_rate_limits(self):
         self.assertEqual(self.upload(content=b"not-pdf").status_code, 415)
@@ -342,16 +412,44 @@ class Phase2Tests(unittest.TestCase):
             self.assertEqual(self.upload().status_code, 202)
             self.assertEqual(self.upload(content=b"%PDF-different").status_code, 429)
 
-    def test_failed_vector_deletion_excludes_paper_until_cleanup_succeeds(self):
+    def test_failed_permanent_deletion_is_not_restorable_and_retries(self):
         paper = self.ready_paper()
+        self.assertEqual(self.client.delete(f"/documents/{paper.id}", headers=self.headers()).status_code, 200)
         self.index.delete_by_document_id.side_effect = ConnectionError("index unavailable")
-        self.assertEqual(self.client.delete(f"/documents/{paper.id}", headers=self.headers()).status_code, 503)
+        self.assertEqual(self.client.delete(f"/paper-trash/{paper.id}", headers=self.headers()).status_code, 503)
         with self.factory() as db:
-            self.assertEqual(db.get(Paper, paper.id).status, "failed")
+            self.assertEqual(db.get(Paper, paper.id).status, "deleted")
+        self.assertEqual(self.client.post(f"/paper-trash/{paper.id}/restore", headers=self.headers()).status_code, 409)
         response = self.client.post("/query", headers=self.headers(), json={"query": "question", "document_ids": [paper.id]})
         self.assertEqual(response.status_code, 404)
         self.index.delete_by_document_id.side_effect = None
-        self.assertEqual(self.client.delete(f"/documents/{paper.id}", headers=self.headers()).status_code, 200)
+        self.assertEqual(self.client.delete(f"/paper-trash/{paper.id}", headers=self.headers()).status_code, 200)
+        with self.factory() as db:
+            self.assertIsNone(db.get(Paper, paper.id))
+
+    def test_expired_trash_cannot_restore_and_dispatcher_removes_pdf(self):
+        from src.workers.trash import purge_expired
+
+        job_data = self.upload().json()
+        with self.factory.begin() as db:
+            paper = db.get(Paper, job_data["document_id"])
+            job = db.get(IngestionJob, job_data["job_id"])
+            paper.status, job.status = "failed", "failed"
+            path = CONFIG.UPLOAD_DIR / job.pdf_path
+            index_document_id = paper.index_document_id
+        paper_id = job_data["document_id"]
+        self.assertEqual(self.client.delete(f"/documents/{paper_id}", headers=self.headers()).status_code, 200)
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.upload().status_code, 409)
+        with self.factory.begin() as db:
+            db.get(Paper, paper_id).deleted_at = utc_now() - timedelta(days=30, seconds=1)
+        self.assertEqual(self.client.post(f"/paper-trash/{paper_id}/restore", headers=self.headers()).status_code, 409)
+        purge_expired(self.factory, self.index)
+        self.index.delete_by_document_id.assert_called_once_with(index_document_id)
+        self.assertFalse(path.exists())
+        with self.factory() as db:
+            self.assertIsNone(db.get(Paper, paper_id))
+            self.assertIsNone(db.get(IngestionJob, job_data["job_id"]))
 
     def test_question_limit_is_per_identity_and_counts_model_attempts(self):
         with patch.object(CONFIG, "QUERY_LIMIT_PER_MINUTE", 1):
