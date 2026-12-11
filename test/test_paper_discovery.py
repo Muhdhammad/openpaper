@@ -119,23 +119,47 @@ class DiscoveryTransportTests(unittest.TestCase):
             self.fetch.side_effect = [
                 {"data": [seed]},
                 {"results": [{"id": "https://openalex.org/W42", "doi": "https://doi.org/10.1234/shared",
-                              "display_name": "Shared", "publication_year": 2024, "cited_by_count": 100}]},
+                              "display_name": "Shared", "publication_year": 2024, "cited_by_count": 100,
+                              "best_oa_location": {"is_oa": True, "landing_page_url": "https://library.example/shared"},
+                              "locations": [{"is_oa": True, "pdf_url": "https://library.example/shared.pdf"}]}]},
                 {"message": {"items": [
                     {"DOI": "10.1234/shared", "title": ["Shared"], "published": {"date-parts": [[2024]]},
                      "container-title": ["Journal"], "is-referenced-by-count": 20},
                     {"DOI": "10.1234/unique", "title": ["Another paper"], "published": {"date-parts": [[2024]]}},
+                    {"DOI": "10.1234/closed", "title": ["Closed paper"], "published": {"date-parts": [[2024]]}},
                 ]}},
+                {"results": [
+                    {"doi": "https://doi.org/10.1234/unique", "best_oa_location": {
+                        "is_oa": True, "landing_page_url": "https://library.example/unique", "pdf_url": "javascript:alert(1)"}},
+                    {"doi": "https://doi.org/10.1234/closed", "locations": [{"is_oa": False, "pdf_url": "https://publisher.example/closed.pdf"}]},
+                ]},
             ]
             rows = self.client.search(["search query"], {"start_year": 2024, "end_year": 2025}, directions=[]).papers
-        shared, crossref = rows
+        shared, crossref, closed = rows
         self.assertEqual(shared["origins"], ["Semantic Scholar", "OpenAlex", "Crossref"])
         self.assertEqual((shared["venue"], shared["citation_source"], shared["citations"]), ("Journal", "Semantic Scholar", 11))
+        self.assertEqual(shared["oa_pdf_url"], "https://library.example/shared.pdf")
         self.assertEqual((crossref["doi"], crossref["origins"]), ("10.1234/unique", ["Crossref"]))
-        scholar_request, openalex_request, crossref_request = [call.kwargs for call in self.fetch.call_args_list]
+        self.assertEqual(crossref["oa_landing_url"], "https://library.example/unique")
+        self.assertNotIn("oa_pdf_url", crossref)
+        self.assertNotIn("oa_pdf_url", closed)
+        scholar_request, openalex_request, crossref_request, open_access_request = [call.kwargs for call in self.fetch.call_args_list]
         self.assertEqual(scholar_request["headers"]["x-api-key"], "scholar-fixture")
         self.assertEqual(openalex_request["params"]["api_key"], "alex-fixture")
         self.assertEqual(crossref_request["params"]["mailto"], "fixture@example.org")
         self.assertEqual(crossref_request["params"]["filter"], "from-pub-date:2024-01-01,until-pub-date:2025-12-31")
+        self.assertEqual(open_access_request["params"]["filter"], "doi:https://doi.org/10.1234/unique|https://doi.org/10.1234/closed")
+
+    def test_open_access_lookup_failure_keeps_the_doi_result(self):
+        with patch.object(CONFIG, "TAVILY_API_KEY", None):
+            self.fetch.side_effect = [
+                {"data": []}, {"results": []},
+                {"message": {"items": [{"DOI": "10.1234/unique", "title": ["An article"]}]}},
+                requests.Timeout(),
+            ]
+            result = self.client.search(["AI agents"], {}, directions=[])
+        self.assertEqual(result.papers[0]["doi"], "10.1234/unique")
+        self.assertIn("OpenAlex open-access lookup was unavailable for this search.", result.gaps)
 
     def test_google_scholar_reports_the_query_and_merges_known_papers(self):
         seed = {**paper("a"), "title": "Language models for software testing"}

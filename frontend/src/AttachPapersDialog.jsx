@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import Icon from "./Icons";
 import LibraryPaperText from "./LibraryPaperText";
 import { paperMatchesQuery, paperTitle } from "./paperActions";
-import { pendingPaperStatuses } from "./paperStatus";
+import { isReadyPaper, pendingPaperStatuses } from "./paperStatus";
 import useApi from "./useApi";
 
 const attachmentLimit = 100;
@@ -31,7 +31,7 @@ export default function AttachPapersDialog({ selectedPapers, onClose, onApply, o
         const ready = new Map();
         const unready = [];
         for (const paper of library.papers) {
-          if (paper.status === "ready" && paper.document_id) ready.set(paper.document_id, paper);
+          if (isReadyPaper(paper)) ready.set(paper.document_id, paper);
           else unready.push(paper);
         }
         setPapers({ ready, unready });

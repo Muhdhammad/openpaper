@@ -309,7 +309,8 @@ class ResearchService(PublicationWorkflow):
                         rows = store_candidates(db, run.id, candidates)
                         output = {"papers": [{"id": c.id, "arxiv_id": c.arxiv_id, "title": c.title, "abstract": c.abstract[:1600],
                             "first_submitted": c.published.isoformat() if c.published else None,
-                            **{key: value for key, value in (c.discovery_metadata or {}).items() if key != "library_document_id"}} for c in rows],
+                            **{key: value for key, value in (c.discovery_metadata or {}).items()
+                               if key not in {"library_document_id", "oa_pdf_url", "oa_landing_url"}}} for c in rows],
                             "filters": filters, "source_gaps": found.gaps}
                     if multi:
                         found.report("Library", "complete", query=library_query,

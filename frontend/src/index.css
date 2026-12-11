@@ -455,7 +455,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .ai-thinking-lines span { width: 92%; height: 10px; border-radius: 999px; background: linear-gradient(90deg, color-mix(in srgb, var(--brand) 6%, var(--panel)) 0%, color-mix(in srgb, var(--brand) 6%, var(--panel)) 35%, color-mix(in srgb, var(--brand) 15%, var(--panel)) 50%, color-mix(in srgb, var(--brand) 6%, var(--panel)) 65%); background-size: 200% 100%; animation: shimmer 1.6s ease-in-out infinite; }
 .ai-thinking-lines span:nth-child(2) { width: 78%; }.ai-thinking-lines span:nth-child(3) { width: 56%; }
 
-.library-content { scrollbar-color: var(--line-strong) transparent; }
+.library-content { scrollbar-width: none; }
+.library-content::-webkit-scrollbar { display: none; }
 .eyebrow { color: var(--brand-ink); }
 .library-title-row p { color: var(--ink-2); font-size: 13px; }
 .primary-button { height: 40px; padding: 0 14px; border: 0; border-radius: 12px; color: var(--canvas); background: var(--ink); box-shadow: var(--shadow-pill); font-size: 12px; }

@@ -111,16 +111,27 @@ class PublicationFlowTests(unittest.TestCase):
         ], 0)
         self.source.search.return_value = [metadata(), {
             "doi": "10.1234/external", "title": "External research", "year": 2024, "origins": ["Crossref"],
+            "oa_pdf_url": "https://repository.example/external.pdf",
         }, {
             "google_scholar_id": "Example-id_1", "google_scholar_cluster": "1234567890",
             "title": "Google Scholar result", "year": 2024, "origins": ["Google Scholar"],
+            "oa_pdf_url": "https://user@repository.example/full.pdf", "oa_landing_url": "https://repository.example/full-text",
         }]
         run = self.discovery()
         library, external, google = run["papers"]
         self.assertTrue(library["from_library"])
         self.assertEqual((library["document_id"], library["origins"], library["importable"]), (own.id, ["Library"], False))
         self.assertEqual(external["abstract_url"], "https://doi.org/10.1234/external")
+        self.assertEqual(external["pdf_url"], "https://repository.example/external.pdf")
+        self.assertFalse(external["importable"])
         self.assertEqual(google["abstract_url"], "https://scholar.google.com/scholar?cluster=1234567890")
+        self.assertIsNone(google["pdf_url"])
+        self.assertEqual(google["open_full_text_url"], "https://repository.example/full-text")
+        self.assertNotIn("repository.example", self.controller.assess.call_args.args[0])
+        saved = self.client.put(f"/research-runs/{run['id']}/papers/{external['id']}/bookmark", headers=self.headers())
+        self.assertEqual(saved.status_code, 200, saved.text)
+        bookmarks = self.client.get("/paper-library", headers=self.headers()).json()["saved"]
+        self.assertEqual(bookmarks[0]["pdf_url"], external["pdf_url"])
         self.assertEqual(self.rag.retriever.search.call_args.kwargs["document_ids"], [own.index_document_id])
         self.import_publisher.assert_not_called()
         self.assertEqual(self.client.get(f"/paper-library/{own.id}", headers=self.headers()).status_code, 200)

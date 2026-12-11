@@ -41,6 +41,7 @@ function PaperDetails({ paper, onChat }) {
   const date = new Date(paper.first_submitted || "");
   const published = Number.isNaN(date.getTime()) ? paper.year : publicationDate.format(date);
   const source = paperSource(paper);
+  const hasOpenAccess = Boolean(paper.pdf_url || paper.open_full_text_url);
   const link = source || window.location.href;
 
   async function share() {
@@ -56,9 +57,9 @@ function PaperDetails({ paper, onChat }) {
     <article className="paper-page-details">
       <h1>{title}</h1>
       {venue && <p className="paper-page-venue"><Icon name="document" />{venue}</p>}
-      {(published || paper.pdf_url) && <p className="paper-page-venue paper-page-muted">
+      {(published || hasOpenAccess) && <p className="paper-page-venue paper-page-muted">
         {published && <span>Published {published}</span>}
-        {paper.pdf_url && <span className="paper-page-open-access">Open access</span>}
+        {hasOpenAccess && <span className="paper-page-open-access">Open access</span>}
       </p>}
       {authorLine && <p>{authorLine}</p>}
       {source && <div className="paper-page-source">
@@ -68,9 +69,9 @@ function PaperDetails({ paper, onChat }) {
       <div className="paper-page-citations"><span className="paper-page-muted">Citations</span><strong>{paper.citation_count?.toLocaleString() ?? "Unavailable"}</strong></div>
       <div className="paper-page-actions">
         <button className="paper-page-chat" type="button" disabled={paper.status !== "ready" || !paper.document_id} onClick={() => onChat(paper, title)}><Icon name="message" />AI Chat</button>
-        {paper.pdf_url ? <a href={paper.pdf_url} target="_blank" rel="noreferrer"><Icon name="file" />View PDF</a> : (
-          <button type="button" disabled={!paper.document_id || paper.status === "deleted" || openingPdf} onClick={viewUploadedPdf}><Icon name="file" />View PDF</button>
-        )}
+        {paper.pdf_url ? <a href={paper.pdf_url} target="_blank" rel="noreferrer"><Icon name="file" />View PDF</a>
+          : paper.document_id ? <button type="button" disabled={paper.status === "deleted" || openingPdf} onClick={viewUploadedPdf}><Icon name="file" />View PDF</button>
+            : paper.open_full_text_url && <a href={paper.open_full_text_url} target="_blank" rel="noreferrer"><Icon name="external" />Read full text</a>}
         <button type="button" onClick={copyCitation}><Icon name="copy" />Cite</button>
         <button className="paper-page-action-plain" type="button" onClick={() => copy(link, "Link")}><Icon name="external" />Copy link</button>
         <button className="paper-page-action-plain" type="button" onClick={share}><Icon name="share" />Share</button>

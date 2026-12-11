@@ -107,7 +107,8 @@ export default function LibraryPaperMenu({ paper, title, saved, href, onView, on
           onView(paper.id);
         }}><Icon name="document" />View paper</a>
         {paper.pdf_url ? <a href={paper.pdf_url} target="_blank" rel="noreferrer" onClick={closeMenu}><Icon name="file" />View PDF</a>
-          : paper.document_id && paper.status !== "deleted" && <button type="button" onClick={() => { closeMenu(); viewUploadedPdf(); }}><Icon name="file" />View PDF</button>}
+          : paper.document_id && paper.status !== "deleted" ? <button type="button" onClick={() => { closeMenu(); viewUploadedPdf(); }}><Icon name="file" />View PDF</button>
+            : paper.open_full_text_url && <a href={paper.open_full_text_url} target="_blank" rel="noreferrer" onClick={closeMenu}><Icon name="external" />Read full text</a>}
         <button type="button" onClick={() => { closeMenu(); copyCitation(); }}><Icon name="copy" />Copy citation</button>
         {paper.document_id && paper.status === "ready" && <button type="button" onClick={fillMetadata}>
           <Icon name="search" />Fill metadata

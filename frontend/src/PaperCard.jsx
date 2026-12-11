@@ -18,7 +18,8 @@ export default function PaperCard({ paper, selection, onBookmark, onRetry, onDis
   const progress = pendingPaperStatuses.has(paper.status) && paper.progress > 0 ? ` · ${paper.progress}%` : "";
   const bookmarkLabel = paper.bookmark_id ? "Remove bookmark" : "Bookmark paper";
   const sourceUrl = paperSource(paper);
-  const sourceLabel = paper.doi ? "Open DOI" : "View source";
+  const accessUrl = !paper.from_library && (paper.pdf_url || paper.open_full_text_url);
+  const accessLabel = paper.pdf_url ? "View PDF" : "Read full text";
   const source = paper.from_library ? "In your Library" : paper.origins?.join(" · ") || (paper.arxiv_id ? "arXiv" : paper.file_name ? "PDF upload" : "");
   const citationLabel = paper.citation_count != null && `${paper.citation_count.toLocaleString()} citations`;
   const metadata = (compact ? [year, citationLabel, source] : [source, year]).filter(Boolean).join(" · ");
@@ -54,17 +55,18 @@ export default function PaperCard({ paper, selection, onBookmark, onRetry, onDis
             {paper.citation_count == null ? "Citation count unavailable" : `Cited by ${paper.citation_count.toLocaleString()}`}
           </span>}
           {status ? <span className="paper-card-status" data-status={paper.status}><i />{status}{progress}</span>
-            : paper.importable === false ? <span>PDF unavailable</span>
-              : !importsEnabled && paper.importable ? <span>Imports disabled</span> : null}
+            : !importsEnabled && paper.importable ? <span>Imports disabled</span> : null}
           {paper.status === "failed" && onRetry && paper.import_id && importsEnabled &&
             <button className="paper-retry" type="button" disabled={busy} onClick={onRetry}>Retry import</button>}
         </div>
         <div className="paper-card-actions">
           {paper.from_library && <a href={`?view=library&paper=${encodeURIComponent(paper.document_id)}`}
             target="_blank" rel="noreferrer" aria-label={`Open ${title} in Library`} title="Open in Library"><Icon name="external" /></a>}
-          {(!paper.from_library || paper.doi) && sourceUrl && <a href={sourceUrl} target="_blank" rel="noreferrer"
-            className={paper.doi ? "paper-doi-action" : undefined} aria-label={`${sourceLabel} for ${title}`} data-tooltip={sourceLabel}>
-            {paper.doi && <span>DOI</span>}<Icon name="external" /></a>}
+          {accessUrl && <a href={accessUrl} target="_blank" rel="noreferrer" className="paper-source-action"
+            aria-label={`${accessLabel} for ${title}`}><Icon name={paper.pdf_url ? "file" : "external"} size={14} />{accessLabel}</a>}
+          {(!paper.from_library || paper.doi) && sourceUrl && sourceUrl !== accessUrl && <a href={sourceUrl} target="_blank" rel="noreferrer"
+            className="paper-source-action" aria-label={`View source for ${title}`} data-tooltip="View source">
+            <span>{paper.doi ? "DOI" : "View source"}</span><Icon name="external" size={14} /></a>}
           {onBookmark && <button type="button" onClick={onBookmark} disabled={busy}
             aria-pressed={Boolean(paper.bookmark_id)} aria-label={`${bookmarkLabel}: ${title}`} data-tooltip={bookmarkLabel}>
             <Icon name={paper.bookmark_id ? "bookmarkFilled" : "bookmark"} />

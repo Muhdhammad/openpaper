@@ -10,7 +10,7 @@ import Icon from "./Icons";
 import LibraryPaperMenu from "./LibraryPaperMenu";
 import LibraryPaperText from "./LibraryPaperText";
 import { paperMatchesQuery, paperTitle } from "./paperActions";
-import { pendingPaperStatuses } from "./paperStatus";
+import { isReadyPaper, pendingPaperStatuses } from "./paperStatus";
 import { uploadPaper } from "./uploadPaper";
 import useApi from "./useApi";
 
@@ -52,8 +52,10 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
   }, [api, refreshVersion, libraryRevision]);
 
   const search = query.trim().toLowerCase();
-  const readyCount = documents.filter((paper) => paper.status === "ready").length;
+  const readyCount = documents.filter(isReadyPaper).length;
   const visiblePapers = (section === "saved" ? saved : documents).filter((paper) => paperMatchesQuery(paper, search));
+  const readyPapers = visiblePapers.filter(isReadyPaper);
+  const unreadyPapers = visiblePapers.filter((paper) => !isReadyPaper(paper));
 
   function bookmarkChanged(paper, bookmarkId) {
     if (!bookmarkId) {
@@ -88,14 +90,21 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
     }
   }
 
+  function renderPaper(paper) {
+    return <LibraryPaperRow key={paper.id} paper={paper} saved={section === "saved"}
+      href={paperUrl(paper.id)} onView={onViewPaper} onBookmark={bookmarkChanged} onRemoved={paperRemoved}
+      onMetadataFilled={() => setRefreshVersion((value) => value + 1)}
+      onFeedback={(text, error = false) => setActionFeedback({ text, error })} />;
+  }
+
   return (
     <div className="library-page">
-      <section className="library-content">
+      <section className="library-content" aria-labelledby="library-title" tabIndex={0}>
         <div className="library-title-row">
           <div>
             <div className="library-heading">
               <button className="mobile-menu-button" type="button" onClick={onMenu} aria-label="Open navigation"><Icon name="menu" /></button>
-              <span className="library-title" role="heading" aria-level={1}>Library</span>
+              <span className="library-title" id="library-title" role="heading" aria-level={1}>Library</span>
             </div>
             <p>Add papers to your private library. Ready papers remain available while others process.</p>
           </div>
@@ -118,10 +127,13 @@ export default function KnowledgeBase({ onMenu, onBookmark, onUnbookmark, paperU
         <div className="paper-card-list library-paper-list" aria-busy={loading}>
           {loading ? <LibrarySkeleton /> : visiblePapers.length === 0 ? (
             <LibraryEmptyState searching={Boolean(search)} saved={section === "saved"} />
-          ) : visiblePapers.map((paper) => <LibraryPaperRow key={paper.id} paper={paper} saved={section === "saved"}
-            href={paperUrl(paper.id)} onView={onViewPaper} onBookmark={bookmarkChanged} onRemoved={paperRemoved}
-            onMetadataFilled={() => setRefreshVersion((value) => value + 1)}
-            onFeedback={(text, error = false) => setActionFeedback({ text, error })} />)}
+          ) : <>
+            {readyPapers.map(renderPaper)}
+            {unreadyPapers.length > 0 && <>
+              <h2 className="library-unready-heading">Unready papers</h2>
+              {unreadyPapers.map(renderPaper)}
+            </>}
+          </>}
         </div>
       </section>
     </div>

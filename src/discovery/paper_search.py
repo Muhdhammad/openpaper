@@ -82,6 +82,31 @@ def paper_doi(value):
     return None
 
 
+def open_access_url(value):
+    """Accept publishable HTTPS links from provider metadata."""
+    if not isinstance(value, str) or len(value) > 2048 or any(char.isspace() or ord(char) < 32 or char == "\\" for char in value):
+        return None
+    try:
+        url = urlsplit(value)
+        if url.scheme == "https" and url.hostname and url.username is None and url.password is None:
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def _openalex_access(work):
+    locations = [work.get("best_oa_location"), *(work.get("locations") or []), work.get("primary_location")]
+    links = {}
+    for location in locations:
+        if not isinstance(location, dict) or location.get("is_oa") is not True:
+            continue
+        for provider_field, field in (("pdf_url", "oa_pdf_url"), ("landing_page_url", "oa_landing_url")):
+            if url := open_access_url(location.get(provider_field)):
+                links.setdefault(field, url)
+    return links
+
+
 def within_years(year, low, high):
     return not (low or high) or (
         type(year) is int and (not low or year >= low) and (not high or year <= high)
@@ -193,6 +218,7 @@ class PaperDiscovery:
                 "authors": [{"name": (a.get("author") or {}).get("display_name")} for a in (work.get("authorships") or [])],
                 "externalIds": {"DOI": doi, "ArXiv": arxiv},
                 "venue": (location.get("source") or {}).get("display_name"),
+                **_openalex_access(work),
             })
         return papers
 
@@ -400,6 +426,7 @@ class PaperDiscovery:
                 for key, value in {
                     "scholar_id": sid, "openalex_id": openalex_id, "doi": doi, "arxiv_base": base,
                     "google_scholar_id": google_id, "google_scholar_cluster": paper.get("google_scholar_cluster"),
+                    "oa_pdf_url": paper.get("oa_pdf_url"), "oa_landing_url": paper.get("oa_landing_url"),
                     "year": year, "venue": (paper.get("venue") or "").strip()[:500],
                     "abstract": (paper.get("abstract") or "")[:8000],
                     "authors": [a["name"][:200] for a in (paper.get("authors") or [])[:100] if a.get("name")],
@@ -469,6 +496,23 @@ class PaperDiscovery:
                 for paper in pending.pop(base, []):
                     paper.update(citations=count, citation_source="OpenAlex")
 
+    def _fill_open_access(self, result):
+        """Look up canonical DOIs that were not already returned by OpenAlex."""
+        pending = {
+            paper["doi"]: paper for paper in result.papers
+            if not paper.get("arxiv_id") and not paper.get("openalex_id")
+            and paper.get("doi") and not re.search(r"[|,]", paper["doi"])
+        }
+        if not pending:
+            return
+        dois = "|".join(f"https://doi.org/{doi}" for doi in pending)
+        works = result.collect("OpenAlex open-access lookup", lambda: self._openalex(
+            filter="doi:" + dois, select="doi,best_oa_location,locations", per_page=len(pending),
+        ))
+        for work in works:
+            if isinstance(work, dict) and (paper := pending.get(paper_doi(work.get("doi")))) is not None:
+                paper.update(_openalex_access(work))
+
     def search(self, keywords, filters, *, directions=("citations", "references"), seed_title=None,
                on_activity=None, include_google_scholar=True):
         result = DiscoveryResult(on_activity=on_activity)
@@ -512,4 +556,5 @@ class PaperDiscovery:
                     metadata.update({key: preprint[key] for key in ("arxiv_id", "published", "updated")})
                     metadata["origins"].append("arXiv")
         self._fill_arxiv_citations(result)
+        self._fill_open_access(result)
         return result

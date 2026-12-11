@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from src.core.config import CONFIG
 from src.core.models import IngestionJob, Paper, PaperBookmark, PublicationCandidate, PublicationImport, ResearchRun, User, utc_now
 from src.discovery.arxiv import paper_urls
-from src.discovery.paper_search import GOOGLE_SCHOLAR_ID, _arxiv_base, paper_doi, within_years
+from src.discovery.paper_search import GOOGLE_SCHOLAR_ID, _arxiv_base, open_access_url, paper_doi, within_years
 from src.processing.extraction import extraction_profile, ingestion_profile
 from src.retrieval.retriever import RetrievalError
 from src.workers.jobs import aware, paper_payload
@@ -57,6 +57,9 @@ def _candidate_metadata(candidate):
         links = {"abstract_url": f"https://scholar.google.com/scholar?{query}", "pdf_url": None}
     else:
         links = {"abstract_url": None, "pdf_url": None}
+    if not links["pdf_url"]:
+        links["pdf_url"] = open_access_url(details.get("oa_pdf_url"))
+    links["open_full_text_url"] = open_access_url(details.get("oa_landing_url"))
     return {"arxiv_id": candidate.arxiv_id, "title": candidate.title,
         "abstract": candidate.abstract, "authors": candidate.authors,
         "first_submitted": candidate.published.isoformat() if candidate.published else None,
@@ -166,6 +169,9 @@ def store_candidates(db, run_id, papers):
         for field in ("doi", "openalex_id", "library_document_id", "google_scholar_id", "google_scholar_cluster"):
             if item.get(field):
                 details[field] = item[field]
+        for field in ("oa_pdf_url", "oa_landing_url"):
+            if url := open_access_url(item.get(field)):
+                details[field] = url
         if item.get("library_document_id"):
             record.title = item["title"]
         if not record.abstract and item.get("abstract"):
@@ -371,7 +377,7 @@ def bookmark_library_paper(db, owner_id, paper_id):
         key = f"arxiv:{card['arxiv_id']}"
         metadata = {field: card[field] for field in (
             "arxiv_id", "title", "abstract", "authors", "first_submitted", "updated", "year", "venue", "doi",
-            "origins", "citation_count", "citation_source", "importable", "abstract_url", "pdf_url",
+            "origins", "citation_count", "citation_source", "importable", "abstract_url", "pdf_url", "open_full_text_url",
         ) if field in card}
     else:
         key = f"document:{card['document_id']}"

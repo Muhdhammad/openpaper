@@ -1,5 +1,5 @@
 .app-shell.openpaper-workspace {
-  --canvas: #121213;
+  --canvas: #0F0F0E;
   --secondary-surface: #1f1f1f;
   --panel: #101010;
   --panel-raised: #161616;
@@ -1131,13 +1131,14 @@ button.discovery-rank-row:hover { background: #242e47; }
 .discovery-paper-authors .discovery-text-action { margin-inline-start: 6px; }
 .discovery-text-action:is(:hover, :focus-visible) { text-decoration: underline; }
 .discovery-paper-card .paper-card-actions :is(button, a) { width: 26px; height: 26px; }
-.paper-card-actions a.paper-doi-action {
+.paper-card-actions a.paper-source-action {
   display: inline-flex;
   justify-content: center;
   gap: 4px;
   width: auto;
   padding-inline: 5px;
   font-size: 11px;
+  white-space: nowrap;
 }
 .publication-empty { padding: 14px; color: var(--ink-3); font-size: 13px; }
 .publication-unavailable { color: var(--ink-3); }
@@ -1189,6 +1190,7 @@ button.discovery-rank-row:hover { background: #242e47; }
 .paper-library-switch button[aria-pressed="true"] { color: var(--ink); background: var(--hover); }
 .paper-library-switch span { color: var(--ink-3); font-size: 11px; }
 .library-paper-list { padding-bottom: 24px; }
+.library-unready-heading { margin: 8px 0 0; padding-inline: clamp(12px, 2vw, 18px); }
 .library-paper-row {
   display: grid;
   grid-template-columns: 21px minmax(0, 1fr) 32px;
@@ -1390,7 +1392,8 @@ button.discovery-rank-row:hover { background: #242e47; }
 .chat-history-search:focus-within { background: #252525; color: var(--ink); }
 .chat-history-search input { width: 100%; min-width: 0; padding: 8px 0; border: 0; outline: 0; color: var(--ink); background: transparent; font-size: 16px; }
 .chat-history-search input::placeholder { color: var(--ink-2); }
-.chat-history-section-title { margin: 16px 12px 8px; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.chat-history-section-title, .library-unready-heading { color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.chat-history-section-title { margin: 16px 12px 8px; }
 .chat-history-results { flex: 1; min-height: 0; padding: 2px; overflow-y: auto; }
 .chat-history-results > p { margin: 10px; color: var(--ink-2); font-size: 14px; }
 .chat-history-thread {
