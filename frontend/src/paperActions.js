@@ -17,6 +17,15 @@ export function paperSource(paper) {
   return paper.doi ? `https://doi.org/${encodeURIComponent(paper.doi).replaceAll("%2F", "/")}` : paper.abstract_url;
 }
 
+export function citationTitle(source) {
+  return (source.paper_title || source.paper)?.replace(/\.pdf$/i, "").trim() || "Paper passage";
+}
+
+export function citationPaperUrl(source) {
+  return typeof source.document_id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(source.document_id)
+    ? `?view=library&paper=${encodeURIComponent(source.document_id)}` : undefined;
+}
+
 export function usePaperActions(paper, onFeedback) {
   const api = useApi();
   const [openingPdf, setOpeningPdf] = useState(false);

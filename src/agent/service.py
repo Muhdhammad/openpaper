@@ -17,8 +17,9 @@ from src.agent.workflows import PublicationWorkflow
 from src.agent.graph import build_graph
 from src.agent.errors import StopResearch
 from src.core.config import CONFIG
-from src.conversations import finish_turn, reserve_turn, scoped_history
+from src.conversations import finish_turn, paper_citation_metadata, reserve_turn, scoped_history
 from src.retrieval.guardrails import public_sources
+from src.retrieval.rag_engine import is_abstract_question, is_comparison_question
 from src.core.database import advisory_lock
 from src.providers.llm import agent_configured, controller as configured_controller, provider_error_message
 from src.workers.jobs import aware
@@ -184,6 +185,11 @@ class ResearchService(PublicationWorkflow):
         elif run.flow_state.get("evidence_check"):
             brief = [{"id": paper.id, "file_name": paper.file_name} for paper in self.guard(owner_id, run_id)[1][:20]]
             options["instructions"] = " Server-selected ready scope (first 20 metadata entries): " + json.dumps(brief) + ". For a content question, prefer ask_library immediately; omit document_ids to use the authorized scope. There is no need to inspect the library first unless metadata is needed to resolve the user's selection."
+        if run.workflow == "library" and len(run.document_scope) > 1 and is_comparison_question(run.question):
+            options["instructions"] = options.get("instructions", "") + (
+                " For comparisons among the selected papers, ask_library can gather evidence from each. "
+                "Omit document_ids unless the user asks to compare a specific subset."
+            )
         content = self.controller.decide(state["messages"], run.model, timeout=self.remaining(run), **options)
         self.guard(owner_id, run_id)
         pending = []
@@ -327,12 +333,21 @@ class ResearchService(PublicationWorkflow):
                     if not selected.issubset(run.document_scope):
                         output = {"error": "Requested paper IDs are outside this run's selected ready scope."}
                     else:
-                        options = {"include_evidence": True} if run.flow_state.get("evidence_check") else {}
+                        request = run.request_payload or {}
+                        compare_selected = request.get("document_ids") is not None or bool(request.get("publication_run_id"))
+                        preserve_question = is_abstract_question(run.question) or (compare_selected and is_comparison_question(run.question))
+                        question = run.question if preserve_question else arguments.question
+                        include_evidence = bool(run.flow_state.get("evidence_check"))
+                        with self.factory() as db:
+                            references = paper_citation_metadata(db, [paper for paper in papers if paper.id in selected],
+                                                                 include_abstracts=is_abstract_question(question))
                         generation_ids = [run.document_scope[key] for key in sorted(selected)]
-                        result = self.rag.generate_response(query=arguments.question, top_k=arguments.top_k,
-                            document_ids=generation_ids, chat_history=scoped_history(run.history, generation_ids), **options)
                         mapping = {value: key for key, value in run.document_scope.items() if key in selected}
-                        output = self.map_result(result, mapping, evidence=bool(options))
+                        result = self.rag.generate_response(query=question, top_k=arguments.top_k,
+                            document_ids=generation_ids, chat_history=scoped_history(run.history, generation_ids),
+                            include_evidence=include_evidence, compare_selected=compare_selected,
+                            paper_references={index_id: references[paper_id] for index_id, paper_id in mapping.items()})
+                        output = self.map_result(result, mapping, evidence=include_evidence, references=references)
         except (ValidationError, ValueError):
             output = {"error": "Invalid tool arguments or result. Respect the declared schema and selected paper IDs."}
         except Exception as exc:
@@ -348,12 +363,12 @@ class ResearchService(PublicationWorkflow):
         return output
 
     @staticmethod
-    def map_result(result, mapping, *, evidence=False):
+    def map_result(result, mapping, *, evidence=False, references=None):
         """Map sources and private evidence to public IDs only after scope checks."""
-        output = {"answer": result["answer"], "sources": public_sources(result.get("sources", []), mapping)}
+        output = {"answer": result["answer"], "sources": public_sources(result.get("sources", []), mapping, references)}
         if evidence:
             entries = result.get("evidence", [])
-            mapped = public_sources([item["source"] for item in entries], mapping)
+            mapped = public_sources([item["source"] for item in entries], mapping, references)
             output["evidence"] = [{"source": source, "text": item.get("text", "")} for source, item in zip(mapped, entries)]
         return output
 

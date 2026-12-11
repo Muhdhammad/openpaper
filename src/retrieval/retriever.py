@@ -1,6 +1,7 @@
 import logging
 import math
 import time
+from itertools import zip_longest
 from typing import Optional
 
 from qdrant_client import models
@@ -29,6 +30,27 @@ class Retriever:
         self.dense_embed = dense_embed
         self.sparse_embed = sparse_embed
 
+    @staticmethod
+    def _scope_filter(document_ids, paper_filter):
+        conditions = []
+        if document_ids is not None:
+            conditions.append(models.FieldCondition(key="document_id", match=models.MatchAny(any=document_ids)))
+        if paper_filter:
+            conditions.append(models.FieldCondition(key="file_name", match=models.MatchValue(value=paper_filter)))
+        return models.Filter(must=conditions) if conditions else None
+
+    def _vector_query(self, dense, sparse, search_filter, limit):
+        if sparse is not None:
+            return models.QueryRequest(
+                prefetch=[models.Prefetch(query=vector, using=name, filter=search_filter, limit=limit * 2)
+                          for vector, name in ((dense, self.vectordb.dense_vector_name), (sparse, self.vectordb.sparse_vector_name))],
+                query=models.FusionQuery(fusion=models.Fusion.RRF), filter=search_filter, limit=limit, with_payload=True,
+            )
+        return models.QueryRequest(
+            query=dense, using=self.vectordb.dense_vector_name, filter=search_filter, limit=limit, with_payload=True,
+            params=models.SearchParams(quantization=models.QuantizationSearchParams(ignore=True, rescore=True, oversampling=2.0)),
+        )
+
     def search(
         self,
         query: str,
@@ -49,73 +71,96 @@ class Retriever:
         started = time.perf_counter()
         stage = "document filter"
         try:
-            conditions = []
-            if document_ids is not None:
-                conditions.append(models.FieldCondition(
-                    key="document_id", match=models.MatchAny(any=document_ids),
-                ))
-            if paper_filter:
-                conditions.append(models.FieldCondition(
-                    key="file_name", match=models.MatchValue(value=paper_filter),
-                ))
-            search_filter = models.Filter(must=conditions) if conditions else None
-
+            search_filter = self._scope_filter(document_ids, paper_filter)
             stage = "dense embedding"
             dense_vector = self.dense_embed.embed_text(query)
+            sparse_vector = None
             if use_hybrid_search:
                 stage = "sparse embedding"
                 sparse_vector = self.sparse_embed.embed_text(query)
-
-                stage = "hybrid Qdrant search"
-                results = self.vectordb.query_points(
-                    collection_name=self.vectordb.collection_name,
-                    prefetch=[
-                        models.Prefetch(
-                            query=dense_vector,
-                            using=self.vectordb.dense_vector_name,
-                            filter=search_filter,
-                            limit=top_k * 2,
-                        ),
-                        models.Prefetch(
-                            query=sparse_vector,
-                            using=self.vectordb.sparse_vector_name,
-                            filter=search_filter,
-                            limit=top_k * 2,
-                        ),
-                    ],
-                    query=models.FusionQuery(fusion=models.Fusion.RRF),
-                    limit=top_k,
-                    query_filter=search_filter,
-                    timeout=_QDRANT_TIMEOUT_SECONDS,
-                ).points
-            else:
-                stage = "dense Qdrant search"
-                results = self.vectordb.query_points(
-                    collection_name=self.vectordb.collection_name,
-                    query=dense_vector,
-                    using=self.vectordb.dense_vector_name,
-                    limit=top_k,
-                    query_filter=search_filter,
-                    search_params=models.SearchParams(
-                        quantization=models.QuantizationSearchParams(
-                            ignore=True,
-                            rescore=True,
-                            oversampling=2.0,
-                        ),
-                    ),
-                    timeout=_QDRANT_TIMEOUT_SECONDS,
-                ).points
+            stage = "hybrid Qdrant search" if use_hybrid_search else "dense Qdrant search"
+            request = self._vector_query(dense_vector, sparse_vector, search_filter, top_k)
+            results = self.vectordb.query_points(
+                collection_name=self.vectordb.collection_name, prefetch=request.prefetch, query=request.query,
+                using=request.using, limit=request.limit, query_filter=request.filter, search_params=request.params,
+                timeout=_QDRANT_TIMEOUT_SECONDS,
+            ).points
         except Exception as exc:
             raise RetrievalError(f"Retrieval failed during {stage} ({type(exc).__name__})") from exc
 
         require_document_scope(((point.payload or {}).get("document_id") for point in results), document_ids)
+        results = self._rerank(query, results, reranking)
+        return results, time.perf_counter() - started
+
+    def _rerank(self, query, results, reranking, top_n=5):
         if reranking and results and (CONFIG.JINA_API or "").strip():
             try:
-                results = self.rerank_with_jina(query=query, results=results)
+                return self.rerank_with_jina(query=query, results=results, top_n=top_n)
             except Exception as exc:
                 logger.warning("Jina reranking failed (%s). Using Qdrant rankings.", type(exc).__name__)
+        return results
 
-        return results, time.perf_counter() - started
+    def search_by_document(self, query, document_ids, *, top_k, paper_filter=None, use_hybrid_search=False,
+                           reranking=False, preferred_sections=()):
+        """Embed once and run independent ranked searches for each selected paper."""
+        if not document_ids:
+            return {}
+        stage = "dense embedding"
+        try:
+            dense = self.dense_embed.embed_text(query)
+            sparse = None
+            if use_hybrid_search:
+                stage = "sparse embedding"
+                sparse = self.sparse_embed.embed_text(query)
+            stage = "per-paper Qdrant search"
+            requests_ = [self._vector_query(dense, sparse, self._scope_filter([document_id], paper_filter), top_k * 2)
+                         for document_id in document_ids]
+            responses = self.vectordb.query_batch_points(collection_name=self.vectordb.collection_name,
+                                                        requests=requests_, timeout=_QDRANT_TIMEOUT_SECONDS)
+            if len(responses) != len(document_ids):
+                raise ValueError("Unexpected number of per-paper results")
+        except Exception as exc:
+            raise RetrievalError(f"Retrieval failed during {stage} ({type(exc).__name__})") from exc
+        grouped = {document_id: response.points for document_id, response in zip(document_ids, responses)}
+        for document_id, points in grouped.items():
+            require_document_scope(((point.payload or {}).get("document_id") for point in points), [document_id])
+
+        # Interleave the rerank candidates so each paper contributes before any contributes a second chunk.
+        candidates = [point for row in zip_longest(*grouped.values()) for point in row if point is not None][:30]
+        ranked = self._rerank(query, candidates, reranking, top_n=len(candidates))
+        if ranked is not candidates:
+            by_rank = {point.id: rank for rank, point in enumerate(ranked)}
+            grouped = {key: sorted(points, key=lambda point: by_rank.get(point.id, len(ranked)))
+                       for key, points in grouped.items()}
+        for document_id, points in grouped.items():
+            if preferred_sections:
+                # Reserve a slot for a relevant section when ordinary relevance ranked it just below the cutoff.
+                preferred = next((point for point in points if any(term in str(point.payload.get("section") or point.payload.get("section_path") or "").casefold()
+                                                                  for term in preferred_sections)), None)
+                if preferred is not None and preferred not in points[:top_k]:
+                    points = [*points[:top_k - 1], preferred]
+            grouped[document_id] = points[:top_k]
+        return grouped
+
+    def abstract_chunks(self, document_ids):
+        """Read section-labeled chunks from authorized papers without global ranking."""
+        if not document_ids:
+            return []
+        labels = models.MatchAny(any=["Abstract", "ABSTRACT", "abstract"])
+        abstract_filter = models.Filter(
+            must=[models.FieldCondition(key="document_id", match=models.MatchAny(any=document_ids))],
+            should=[models.FieldCondition(key=key, match=labels) for key in ("section_path", "section")],
+        )
+        try:
+            points, _ = self.vectordb.client.scroll(
+                collection_name=self.vectordb.collection_name, scroll_filter=abstract_filter,
+                limit=min(256, len(document_ids) * 8), with_payload=True, with_vectors=False,
+                timeout=_QDRANT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            raise RetrievalError(f"Retrieval failed during abstract lookup ({type(exc).__name__})") from exc
+        require_document_scope(((point.payload or {}).get("document_id") for point in points), document_ids)
+        return sorted((point.payload or {} for point in points), key=lambda payload: payload.get("chunk_index") or 0)
 
     def rerank_with_jina(self, query: str, results: list, top_n: int = 5) -> list:
         """Validate Jina's ranking before adding scores to the returned points."""

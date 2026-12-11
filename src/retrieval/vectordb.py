@@ -191,6 +191,12 @@ class QdrantVDB:
         with index_lock(self, shared=True):
             return self.client.query_points(**kwargs)
 
+    def query_batch_points(self, **kwargs):
+        """Apply the same index lock to a batch of scoped vector queries."""
+        from src.core.database import index_lock
+        with index_lock(self, shared=True):
+            return self.client.query_batch_points(**kwargs)
+
     def check_health(self):
         """Check for broken points without payload"""
 

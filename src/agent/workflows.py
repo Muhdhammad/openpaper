@@ -10,7 +10,8 @@ from sqlalchemy import select
 from src.agent.contracts import DiscoveryAssessment, EvidenceAssessment
 from src.agent.errors import StopResearch
 from src.core.config import CONFIG
-from src.conversations import scoped_history
+from src.conversations import paper_citation_metadata, scoped_history
+from src.retrieval.rag_engine import is_comparison_question
 from src.workers.jobs import aware
 from src.core.models import PublicationCandidate, ResearchToolCall, utc_now
 
@@ -226,7 +227,7 @@ class PublicationWorkflow:
         # Comparisons require coverage across the selected papers.
         covered = {item["source"].get("document_id") for item in evidence}
         missing = set(run.document_scope) - covered
-        if len(run.document_scope) > 1 and re.search(r"\b(compare|comparison|contrast|across|between|versus)\b", run.question, re.I) and missing:
+        if len(run.document_scope) > 1 and is_comparison_question(run.question) and missing:
             check["adequate"] = False
             check["gaps"] = check["gaps"] + ["No retrieved evidence for: " + ", ".join(p.file_name for p in papers if p.id in missing)]
             focus = missing
@@ -244,7 +245,7 @@ class PublicationWorkflow:
 
     def evidence_refine(self, owner_id, run_id, state):
         """Retrieve once within the same scope and synthesize from the evidence union."""
-        run, _ = self.guard(owner_id, run_id)
+        run, papers = self.guard(owner_id, run_id)
         prior = state["candidate_result"].get("evidence", [])
         index_evidence = [{"source": {**item["source"], "document_id": run.document_scope[item["source"]["document_id"]]}, "text": item["text"]} for item in prior]
         focus = state["focus_ids"]
@@ -253,11 +254,15 @@ class PublicationWorkflow:
 
         def retrieve():
             """Use the RAG's existing retrieval/reranking path; do not rerank its union."""
+            with self.factory() as db:
+                references = paper_citation_metadata(db, papers)
+            request = run.request_payload or {}
             answer = self.rag.refine_response(query=run.question, retrieval_query=state["retrieval_revision"], previous_evidence=index_evidence,
                 document_ids=[run.document_scope[key] for key in focus],
                 chat_history=scoped_history(run.history, run.document_scope.values()),
-                previous_answer=state["candidate_result"]["answer"])
-            return self.map_result(answer, {v: k for k, v in run.document_scope.items()}, evidence=True)
+                previous_answer=state["candidate_result"]["answer"],
+                compare_selected=request.get("document_ids") is not None or bool(request.get("publication_run_id")))
+            return self.map_result(answer, {v: k for k, v in run.document_scope.items()}, evidence=True, references=references)
 
         answer = self.cached_step(owner_id, run_id, "evidence-refinement", "refine_library", retrieve, kind="tool")
         keys = lambda entries: {(item["source"].get("document_id"), item["source"].get("chunk_index")) for item in entries}

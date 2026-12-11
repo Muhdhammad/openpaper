@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from src.core.config import CONFIG
 from src.workers.jobs import aware, ensure_user
-from src.core.models import Chat, Message, User, utc_now
+from src.core.models import Chat, Message, Paper, PublicationImport, User, utc_now
 
 _HISTORY_SCOPE = "_history_document_generations"
 
@@ -37,10 +37,43 @@ def chat_payload(chat: Chat) -> dict:
     return {"id": chat.id, "title": chat.title, "starred": chat.starred, "updated_at": chat.updated_at.isoformat()}
 
 
-def messages_payload(db, chat_id: str) -> list[dict]:
+def paper_citation_metadata(db, papers, *, include_abstracts=False):
+    """Read citation metadata from the already authorized paper records."""
+    references = {paper.id: {"file_name": paper.file_name} for paper in papers}
+    fields = ("title", "abstract") if include_abstracts else ("title",)
+    for paper in papers:
+        details = paper.bibliographic_metadata or {}
+        for field in fields:
+            if isinstance(details.get(field), str) and details[field].strip():
+                references[paper.id][field] = details[field].strip()
+    unresolved = [paper.id for paper in papers if not references[paper.id].get("title")
+                  or include_abstracts and not references[paper.id].get("abstract")]
+    if unresolved:
+        imported = db.execute(select(PublicationImport.document_id, PublicationImport.paper_metadata)
+                              .where(PublicationImport.document_id.in_(unresolved),
+                                     PublicationImport.owner_id.in_({paper.owner_id for paper in papers}))
+                              .order_by(PublicationImport.updated_at.desc())).all()
+        for document_id, details in imported:
+            for field in fields:
+                value = (details or {}).get(field)
+                if isinstance(value, str) and value.strip():
+                    references[document_id].setdefault(field, value.strip())
+    return references
+
+
+def messages_payload(db, chat_id: str, owner_id: str) -> list[dict]:
     """Return the latest saved messages in chronological order for the UI."""
     messages = db.scalars(select(Message).where(Message.chat_id == chat_id).order_by(Message.created_at.desc(), Message.id.desc()).limit(100)).all()
-    return [{"id": m.id, "role": m.role, "text": m.content, "sources": m.sources,
+    missing = {source["document_id"] for message in messages for source in (message.sources or [])
+               if source.get("document_id") and not source.get("paper_title")}
+    papers = db.scalars(select(Paper).where(Paper.owner_id == owner_id, Paper.id.in_(missing))).all() if missing else []
+    references = paper_citation_metadata(db, papers)
+
+    def source_with_title(source):
+        title = references.get(source.get("document_id"), {}).get("title")
+        return {**source, "paper_title": title} if title and not source.get("paper_title") else source
+
+    return [{"id": m.id, "role": m.role, "text": m.content, "sources": [source_with_title(s) for s in (m.sources or [])],
              "status": m.status, "request_id": m.request_id, "created_at": aware(m.created_at).isoformat(),
              **({"scope": scope} if (scope := _public_scope(m.context_snapshot)) else {})} for m in reversed(messages)]
 

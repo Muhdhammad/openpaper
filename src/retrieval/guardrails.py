@@ -10,6 +10,13 @@ def require_document_scope(document_ids, allowed):
         raise DocumentScopeError("Retrieved content is outside the authorized paper scope")
 
 
-def public_sources(sources, mapping):
+def public_sources(sources, mapping, references=None):
     require_document_scope((source.get("document_id") for source in sources), mapping)
-    return [{**source, "document_id": mapping[source["document_id"]]} for source in sources]
+    result = []
+    for source in sources:
+        paper_id = mapping[source["document_id"]]
+        entry = {**source, "document_id": paper_id}
+        if title := (references or {}).get(paper_id, {}).get("title"):
+            entry["paper_title"] = title
+        result.append(entry)
+    return result

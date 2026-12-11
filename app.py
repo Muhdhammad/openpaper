@@ -24,8 +24,9 @@ from starlette.concurrency import run_in_threadpool
 from src.core.auth import Principal, current_principal
 from src.core.config import CONFIG
 from src.providers.llm import agent_configured
-from src.conversations import chat_payload, finish_turn, messages_payload, owned_chat, reserve_turn, scoped_history
+from src.conversations import chat_payload, finish_turn, messages_payload, owned_chat, paper_citation_metadata, reserve_turn, scoped_history
 from src.retrieval.guardrails import DocumentScopeError, public_sources
+from src.retrieval.rag_engine import is_abstract_question
 from src.core.database import session_factory as default_session_factory
 from src.workers.jobs import aware, ensure_user, job_payload, paper_payload, publish_job, reserve_upload
 from src.workers.trash import move_to_trash, purge_paper, restore_paper, trash_contents
@@ -454,7 +455,7 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
     def chat(chat_id: UUID, identity: Identity, db: Db):
         """Reload saved messages and citations only for the conversation owner."""
         record = owned_chat(db, str(chat_id), identity.user_id)
-        return {**chat_payload(record), "messages": messages_payload(db, record.id)}
+        return {**chat_payload(record), "messages": messages_payload(db, record.id, record.owner_id)}
 
     @application.patch("/chats/{chat_id}")
     def update_chat(chat_id: UUID, payload: ChatUpdate, identity: Identity, db: Db):
@@ -490,19 +491,21 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
             raise HTTPException(422, "Question cannot be blank")
         papers, scope_report = authorized_papers(db, owner_id, payload, with_report=True)
         index_to_public = {paper.index_document_id: paper.id for paper in papers}
+        references = paper_citation_metadata(db, papers, include_abstracts=is_abstract_question(payload.query))
         chat_id, history, cached = reserve_turn(db, owner_id, str(payload.chat_id) if payload.chat_id else None,
             str(payload.request_id), payload.query, replay_document_ids=index_to_public)
         if cached:
             return cached
 
         try:
-            options = {}
+            options = {"paper_references": {index_id: references[public_id] for index_id, public_id in index_to_public.items()},
+                       "compare_selected": payload.document_ids is not None or bool(payload.publication_run_id)}
             if on_delta is not None and on_sources is not None:
                 sources_checked = False
 
                 def send_sources(sources):
                     nonlocal sources_checked
-                    verified = public_sources(sources, index_to_public)
+                    verified = public_sources(sources, index_to_public, references)
                     sources_checked = bool(verified)
                     on_sources(verified)
 
@@ -511,12 +514,12 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
                         raise DocumentScopeError("Answer stream arrived before authorized sources")
                     on_delta(text)
 
-                options = {"on_delta": send_delta, "on_sources": send_sources}
+                options.update(on_delta=send_delta, on_sources=send_sources)
             result = request.app.state.services["rag"].generate_response(
                 query=payload.query, top_k=payload.top_k,
                 document_ids=list(index_to_public), chat_history=scoped_history(history, index_to_public), **options,
             )
-            result["sources"] = public_sources(result["sources"], index_to_public)
+            result["sources"] = public_sources(result["sources"], index_to_public, references)
             if scope_report is not None:
                 result = disclose_scope(result, scope_report)
             finish_turn(db, owner_id, chat_id, str(payload.request_id), result, document_ids=index_to_public)

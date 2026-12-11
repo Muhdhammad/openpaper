@@ -45,6 +45,25 @@ class ScopedRetrievalTests(unittest.TestCase):
         self.assertEqual(len(result), 2)
         self.assertTrue(all(point.payload["document_id"] == "allowed" for point in result))
 
+    def test_separate_paper_searches_share_one_embedding_and_preserve_each_papers_hits(self):
+        self.insert("foreign", [1.0, 0.0], 100.0, 20)
+        self.insert("first", [1.0, 0.0], 8.0, 6)
+        self.insert("second", [0.5, 0.5], 1.0, 2)
+        self.insert("third", [0.0, 1.0], 0.5, 1)
+        document_ids = ["first", "second", "third", "empty"]
+
+        with patch.object(self.retriever, "rerank_with_jina", side_effect=lambda query, results, top_n: results[:1]) as rerank:
+            grouped = self.retriever.search_by_document("Compare methods", document_ids, top_k=2,
+                                                       use_hybrid_search=True, reranking=True)
+
+        self.dense.embed_text.assert_called_once_with("Compare methods")
+        self.sparse.embed_text.assert_called_once_with("Compare methods")
+        rerank.assert_called_once()
+        self.assertEqual(list(grouped), document_ids)
+        self.assertEqual([len(points) for points in grouped.values()], [2, 2, 1, 0])
+        for document_id, points in grouped.items():
+            self.assertTrue(all(point.payload["document_id"] == document_id for point in points))
+
     def test_identical_scope_keeps_dense_and_rrf_order_and_scores(self):
         self.insert("allowed", [0.8, 0.2], 2.0, 1)
         self.insert("allowed", [0.6, 0.4], 1.0, 1)

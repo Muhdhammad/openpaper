@@ -80,6 +80,18 @@ class Phase2Tests(unittest.TestCase):
         """Echo only authorized scope so HTTP tests can detect accidental widening."""
         return {"answer": "Grounded answer", "sources": [{"paper": "same.pdf", "document_id": value, "page_start": 1} for value in kwargs["document_ids"]]}
 
+    def test_chat_load_adds_titles_to_previously_saved_citations(self):
+        paper = self.ready_paper(name="older-file.pdf")
+        response = self.client.post("/query", headers=self.headers(), json={"query": "Question", "document_ids": [paper.id]})
+        self.assertEqual(response.status_code, 200, response.text)
+        prior_source = response.json()["sources"][0]
+        self.assertNotIn("paper_title", prior_source)
+        with self.factory.begin() as db:
+            db.get(Paper, paper.id).bibliographic_metadata = {"title": "Resolved research title"}
+        chat_id = response.json()["chat_id"]
+        saved = self.client.get(f"/chats/{chat_id}", headers=self.headers()).json()["messages"][-1]
+        self.assertEqual(saved["sources"], [{**prior_source, "paper_title": "Resolved research title"}])
+
     def token(self, user="user_alice", **changes):
         now = utc_now()
         claims = {"sub": user, "sid": "sess_test", "iss": CONFIG.CLERK_ISSUER,

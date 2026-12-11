@@ -11,6 +11,7 @@ import { formatAnswerMarkdown } from "./answerMarkdown";
 import Icon, { OpenPaperMark } from "./Icons";
 import { hidePendingCitation, markInlineCitations } from "./inlineCitations";
 import LandingHeading from "./LandingHeading";
+import { citationPaperUrl, citationTitle } from "./paperActions";
 import { pendingPaperStatuses } from "./paperStatus";
 import ResearchActivity from "./ResearchActivity";
 import { markStreamingTail } from "./streamingMarkdown";
@@ -205,6 +206,28 @@ export default function Chat({ messages, streamingReply, canShare, openingChat, 
 const messageClock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const messageDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 
+function AnswerSources({ sources }) {
+  const papers = new Map();
+  for (const source of sources) {
+    const key = source.document_id || citationTitle(source);
+    if (!papers.has(key)) papers.set(key, source);
+  }
+  return (
+    <div className="message-sources">
+      <span className="source-heading">Sources</span>
+      <div className="source-list">
+        {[...papers].map(([key, source]) => {
+          const title = citationTitle(source);
+          const href = citationPaperUrl(source);
+          const content = <><Icon name="file" size={14} /><strong>{title}</strong></>;
+          return href ? <a className="source-chip" key={key} title={title} href={href} target="_blank" rel="noreferrer">{content}</a>
+            : <span className="source-chip" key={key} title={title}>{content}</span>;
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ChatMessage({ message, streaming = false }) {
   const [copyState, setCopyState] = useState("");
   const copyTimer = useRef(null);
@@ -247,18 +270,7 @@ function ChatMessage({ message, streaming = false }) {
       <div className="message-body">
         <div className="message-content"><ReactMarkdown remarkPlugins={[remarkMath]} rehypePlugins={plugins}
           components={components}>{renderedMarkdown}</ReactMarkdown></div>
-        {!streaming && message.sources?.length > 0 && (
-          <div className="message-sources">
-            <span className="source-heading">Sources</span>
-            <div className="source-list">
-              {message.sources.slice(0, 4).map((source, index) => (
-                <div className="source-chip" key={`${source.paper}-${index}`} title={source.paper}>
-                  <span>{index + 1}</span><strong>{source.paper}</strong><small>{source.page_start ? `p. ${source.page_start}` : `chunk ${source.chunk_index}`}</small>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        {!streaming && message.sources?.length > 0 && <AnswerSources sources={message.sources} />}
         {user ? timestamp : !streaming && <div className="message-actions">
           <button type="button" onClick={copyAnswer} aria-label="Copy response" title="Copy response">
             <Icon name={copyState === "Copied" ? "check" : "copy"} size={16} />

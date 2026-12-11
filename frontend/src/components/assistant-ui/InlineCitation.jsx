@@ -1,5 +1,6 @@
 // Adapted from https://r.assistant-ui.com/elements-inline-citation.json (MIT, see LICENSE).
 import { PreviewCard } from "@base-ui/react/preview-card";
+import { citationPaperUrl, citationTitle } from "../../paperActions";
 
 export function Citation({ index, source }) {
   const number = index + 1;
@@ -24,12 +25,11 @@ export function Citation({ index, source }) {
 }
 
 export function PaperCitation({ source }) {
-  const title = source.paper?.replace(/\.pdf$/i, "") || "Paper passage";
+  const title = citationTitle(source);
   const pages = source.page_start != null
     ? source.page_end > source.page_start ? `pp. ${source.page_start}–${source.page_end}` : `p. ${source.page_start}`
     : source.chunk_index != null ? `Chunk ${source.chunk_index}` : "";
   const section = Array.isArray(source.section) ? source.section.join(" › ") : source.section;
-  const url = typeof source.document_id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(source.document_id)
-    ? `?view=library&paper=${encodeURIComponent(source.document_id)}` : undefined;
+  const url = citationPaperUrl(source);
   return <Citation index={source.citation_id - 1} source={{ title, location: [pages, section].filter(Boolean).join(" · "), snippet: source.snippet, url }} />;
 }

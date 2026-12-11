@@ -208,10 +208,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .message-sources { margin-top: 17px; padding-top: 13px; border-top: 1px solid #25272a; }
 .source-heading { display: block; color: #77797c; font-size: 8px; font-weight: 600; text-transform: uppercase; letter-spacing: .09em; margin-bottom: 8px; }
 .source-list { display: flex; flex-wrap: wrap; gap: 7px; }
-.source-chip { max-width: 230px; display: grid; grid-template-columns: 18px minmax(0,1fr) auto; align-items: center; gap: 6px; height: 32px; padding: 0 8px; border: 1px solid #292c2f; border-radius: 6px; color: #a7a9ab; background: #17191b; cursor: pointer; }
-.source-chip > span { width: 17px; height: 17px; display: grid; place-items: center; border-radius: 4px; color: var(--brand-ink); background: var(--brand-soft); font-size: 8px; }
-.source-chip strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 9px; font-weight: 500; }
-.source-chip small { color: #66686b; font-size: 8px; }
+.source-chip { max-width: min(300px, 100%); display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 7px; height: 32px; padding: 0 11px; border: 0; border-radius: 999px; color: var(--ink-2); background: var(--panel-raised); }
+.source-chip strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; }
+a.source-chip:hover { color: var(--ink); background: var(--hover); }
+a.source-chip:focus-visible { outline: 2px solid var(--brand-ring); outline-offset: 2px; }
 .message-actions { display: flex; gap: 3px; margin-top: 10px; }
 .thinking { display: flex; align-items: center; gap: 4px; height: 30px; }
 .thinking i { width: 4px; height: 4px; border-radius: 50%; background: #888a8d; animation: pulse 1.1s infinite ease-in-out; }
@@ -446,9 +446,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .message-error .message-content { color: var(--destructive); }
 .message-sources { border-top-color: var(--line); }
 .source-heading { color: var(--ink-3); }
-.source-chip { height: 36px; border-color: var(--line); border-radius: 10px; color: var(--ink-2); background: var(--panel-raised); box-shadow: var(--shadow-pill); }
-.source-chip > span { color: var(--brand-ink); background: var(--brand-soft); }
-.source-chip small { color: var(--ink-3); }
 .conversation-composer-wrap { background: linear-gradient(transparent, var(--panel) 18%); }
 .composer.compact { box-shadow: var(--shadow-float); }
 .ai-thinking-lines { display: flex; flex-direction: column; gap: 7px; padding: 11px 0 4px; }
@@ -546,9 +543,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .message { grid-template-columns: 38px minmax(0, 1fr); gap: 16px; padding: 25px 0; }
 .message-content { margin-top: 10px; font-size: 15px; }
 .source-heading { font-size: 11px; }
-.source-chip { max-width: 280px; height: 42px; padding: 0 10px; }
-.source-chip > span { width: 21px; height: 21px; font-size: 10px; }
-.source-chip strong { font-size: 12px; }.source-chip small { font-size: 10px; }
 .conversation-composer-wrap { width: min(880px, calc(100% - 48px)); padding-top: 15px; }
 .composer.compact { min-height: 130px; padding: 17px; }.composer.compact textarea { min-height: 44px; }
 

@@ -14,6 +14,85 @@ from src.retrieval.guardrails import DocumentScopeError
 class EvidenceUnionTests(unittest.TestCase):
     """Use actual RAG formatting/generation with deterministic retrieved points."""
 
+    def test_comparison_uses_evidence_from_each_selected_paper_in_one_answer(self):
+        rag = RAG.__new__(RAG)
+        rag.top_k, rag.use_hybrid_search, rag.reranking = 10, True, True
+        rag.prompt_template_str = rag.prompt_template()
+        rag.llm, rag.retriever = Mock(), Mock()
+        rag.llm.invoke.return_value = SimpleNamespace(content="A comparison of the three methods.")
+        document_ids = ["first", "second", "third"]
+        rag.retriever.search_by_document.return_value = {
+            key: [SimpleNamespace(payload={"document_id": key, "file_name": f"{key}.pdf", "chunk_index": 0,
+                                           "text": f"Methods for the {key} paper."})]
+            for key in document_ids
+        }
+        question = "Compare the methods of these three papers."
+
+        answer = rag.generate_response(question, document_ids=document_ids, include_evidence=True)
+
+        rag.retriever.search.assert_not_called()
+        scoped = rag.retriever.search_by_document.call_args
+        self.assertIn("experimental setup", scoped.args[0])
+        self.assertEqual(scoped.args[1], document_ids)
+        self.assertEqual(scoped.kwargs["top_k"], 3)
+        self.assertIn("method", scoped.kwargs["preferred_sections"])
+        self.assertEqual([item["document_id"] for item in answer["sources"]], document_ids)
+        self.assertEqual(rag.llm.invoke.call_count, 1)
+        data = json.loads(rag.llm.invoke.call_args.args[0][1]["content"])
+        self.assertEqual(data["question"], question)
+        self.assertEqual([item["paper"] for item in data["passages"]], [f"{key}.pdf" for key in document_ids])
+
+    def test_comparison_preserves_follow_up_intent_and_reports_a_missing_paper(self):
+        rag = RAG.__new__(RAG)
+        rag.top_k, rag.use_hybrid_search, rag.reranking = 10, True, True
+        rag.prompt_template_str = rag.prompt_template()
+        rag.llm, rag.retriever = Mock(), Mock()
+        rag.llm.invoke.side_effect = [SimpleNamespace(content="Compare the results of both papers."),
+                                      SimpleNamespace(content="Only the first paper has results in the retrieved passages.")]
+        rag.retriever.search_by_document.return_value = {
+            "first": [SimpleNamespace(payload={"document_id": "first", "file_name": "first.pdf",
+                                               "chunk_index": 0, "text": "Reported evaluation results."})],
+            "second": [],
+        }
+
+        rag.generate_response("What about results?", document_ids=["first", "second"],
+                              chat_history=[{"role": "user", "content": "Compare their methods."}],
+                              paper_references={"second": {"title": "Second study"}})
+
+        rag.retriever.search.assert_not_called()
+        self.assertIn("benchmarks, metrics", rag.retriever.search_by_document.call_args.args[0])
+        data = json.loads(rag.llm.invoke.call_args.args[0][1]["content"])
+        self.assertEqual(data["question"], "What about results?")
+        self.assertEqual(data["missing_papers"], ["Second study"])
+
+    def test_abstract_question_uses_scoped_abstracts_and_ignores_heading_fragments(self):
+        rag = RAG.__new__(RAG)
+        rag.prompt_template_str = rag.prompt_template()
+        rag.llm, rag.retriever = Mock(), Mock()
+        rag.llm.invoke.return_value = SimpleNamespace(content="Summary of both available abstracts")
+        rag.retriever.abstract_chunks.return_value = [
+            {"document_id": "second", "chunk_index": 0, "raw_text": "Abstract", "text": "Long title then Abstract"},
+            {"document_id": "second", "file_name": "b.pdf", "chunk_index": 1,
+             "section": "Abstract", "raw_text": "The second work evaluates practical SWE tools."},
+        ]
+        references = {
+            "first": {"title": "First paper", "file_name": "a.pdf", "abstract": "The first work surveys published agent research."},
+            "second": {"title": "Second paper"},
+            "missing": {"title": "Paper without an abstract"},
+        }
+
+        result = rag.generate_response("What are the abstracts of these papers?", document_ids=list(references),
+                                       chat_history=[{"role": "user", "content": "Compare their methods"}], paper_references=references)
+
+        rag.retriever.search.assert_not_called()
+        rag.retriever.abstract_chunks.assert_called_once_with(["second", "missing"])
+        self.assertEqual(rag.llm.invoke.call_count, 1)
+        payload = json.loads(rag.llm.invoke.call_args.args[0][1]["content"])
+        self.assertEqual([item["paper"] for item in payload["passages"]], ["First paper", "Second paper"])
+        self.assertEqual([item["citation"] for item in payload["passages"]], ["[[cite:1]]", "[[cite:2]]"])
+        self.assertEqual(payload["missing_abstracts"], ["Paper without an abstract"])
+        self.assertEqual([source["section"] for source in result["sources"]], ["Abstract", "Abstract"])
+
     def test_first_pass_formats_context_and_sources_for_each_point(self):
         rag = RAG.__new__(RAG)
         rag.top_k, rag.use_hybrid_search, rag.reranking = 10, True, True
