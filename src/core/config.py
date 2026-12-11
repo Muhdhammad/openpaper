@@ -95,6 +95,7 @@ class Settings(BaseSettings):
     ARXIV_IMPORT_ENABLED: bool = True
     EVIDENCE_REFINEMENT_ENABLED: bool = True
     SEMANTIC_SCHOLAR_API_KEY: Optional[str] = None
+    SERPAPI_API_KEY: Optional[str] = None
     TAVILY_API_KEY: Optional[str] = None
     OPENALEX_API_KEY: Optional[str] = None
     CROSSREF_MAILTO: Optional[str] = None

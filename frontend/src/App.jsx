@@ -5,7 +5,7 @@ import Chat from "./Chat";
 import KnowledgeBase from "./KnowledgeBase";
 import LibraryPaperPage from "./LibraryPaperPage";
 import Icon, { OpenPaperMark } from "./Icons";
-import PublicationPanel from "./PublicationPanel";
+import PublicationPanel, { PublicationSummary } from "./PublicationPanel";
 import { pendingPaperStatuses } from "./paperStatus";
 import ChatThreadActions, { ChatChangeDialog, ChatShareDialog } from "./ChatThreadActions";
 import DeleteConfirmation from "./DeleteConfirmation";
@@ -17,17 +17,22 @@ const millisecondsPerDay = 86_400_000;
 
 function workspaceLocation() {
   const query = new URLSearchParams(window.location.search);
-  if (query.get("view") !== "library") return { page: "chat" };
+  if (query.get("view") !== "library") {
+    const threadId = query.get("chat");
+    return { page: "chat", threadId: /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(threadId ?? "") ? threadId : null };
+  }
   const paperId = query.get("paper");
   return paperId ? { page: "paper", paperId } : { page: "kb" };
 }
 
-function workspaceUrl(page, paperId) {
+function workspaceUrl(page, id) {
   const url = new URL(window.location.href);
   if (page === "chat") url.searchParams.delete("view");
   else url.searchParams.set("view", "library");
-  if (page === "paper") url.searchParams.set("paper", paperId);
+  if (page === "paper") url.searchParams.set("paper", id);
   else url.searchParams.delete("paper");
+  if (page === "chat" && id) url.searchParams.set("chat", id);
+  else url.searchParams.delete("chat");
   return url;
 }
 
@@ -37,6 +42,15 @@ function localCalendarDay(date) {
 
 function updateRun(runs, updated) {
   return [updated, ...runs.filter((run) => run.id !== updated.id)];
+}
+
+function hasPublicationResults(run) {
+  return run.workflow === "discover" && run.papers.length > 0 &&
+    !["queued", "running"].includes(run.status);
+}
+
+function shouldOpenPublication(run) {
+  return hasPublicationResults(run) && ["awaiting_selection", "complete"].includes(run.status) && !run.selection_ids?.length;
 }
 
 export default function App() {
@@ -54,7 +68,7 @@ export default function App() {
   const [streamingReply, setStreamingReply] = useState(null);
   const [sendingMode, setSendingMode] = useState(null);
   const sending = sendingMode !== null;
-  const [loadingChat, setLoadingChat] = useState(false);
+  const [loadingChat, setLoadingChat] = useState(() => Boolean(workspaceLocation().threadId));
   const [error, setError] = useState("");
   const [researchEnabled, setResearchEnabled] = useState(false);
   const [chatMode, setChatMode] = useState("Quick answer");
@@ -66,6 +80,9 @@ export default function App() {
   const publicationRun = researchRuns.find((run) => run.id === publicationRunId);
   const [usePublications, setUsePublications] = useState(true);
   const [reviewId, setReviewId] = useState(null);
+  const reviewRun = researchRuns.find((run) => run.id === reviewId && hasPublicationResults(run));
+  const [reviewDrafts, setReviewDrafts] = useState({});
+  const reviewTrigger = useRef(null);
   const selectionVersion = useRef(0);
   const paperVersion = useRef(0);
   const [{ page, paperId }, setLocation] = useState(workspaceLocation);
@@ -152,7 +169,7 @@ export default function App() {
         }
         if (version !== selectionVersion.current || controller.signal.aborted) return;
         setResearchRuns((current) => updateRun(current, updated));
-        if (updated.workflow === "discover" && updated.status === "awaiting_selection") setReviewId(updated.id);
+        if (shouldOpenPublication(updated)) setReviewId(updated.id);
       } catch (failure) {
         if (failure.name !== "AbortError" && version === selectionVersion.current) setError(failure.message);
       } finally {
@@ -192,14 +209,20 @@ export default function App() {
   function rememberRun(run) {
     setActiveResearchId(run.id);
     setResearchRuns((current) => updateRun(current, run));
-    if (run.workflow === "discover" && run.status === "awaiting_selection" && !run.selection_ids?.length) setReviewId(run.id);
+    if (shouldOpenPublication(run)) setReviewId(run.id);
   }
 
+  const restorePage = useEffectEvent(() => {
+    const next = workspaceLocation();
+    setLocation(next);
+    setMobileSidebarOpen(false);
+    if (next.page !== "chat" || next.threadId === chatId) return;
+    if (next.threadId) void openChat(next.threadId, false);
+    else resetChat();
+  });
+
   useEffect(() => {
-    function restorePage() {
-      setLocation(workspaceLocation());
-      setMobileSidebarOpen(false);
-    }
+    restorePage();
     window.addEventListener("popstate", restorePage);
     return () => window.removeEventListener("popstate", restorePage);
   }, []);
@@ -226,7 +249,7 @@ export default function App() {
     } } });
   }
 
-  function newChat() {
+  function resetChat() {
     setInitialPaper(null);
     selectionVersion.current += 1;
     setChatView((view) => view + 1);
@@ -242,11 +265,15 @@ export default function App() {
     setReviewId(null);
     setResearchRuns([]);
     setChatMode("Quick answer");
+  }
+
+  function newChat() {
+    resetChat();
     navigate("chat");
   }
 
   /** Restore canonical saved messages; ignore stale responses after a thread switch. */
-  async function openChat(id) {
+  async function openChat(id, updateUrl = true) {
     setInitialPaper(null);
     const version = ++selectionVersion.current;
     setChatView((view) => view + 1);
@@ -262,7 +289,7 @@ export default function App() {
     setReviewId(null);
     setResearchRuns([]);
     setChatMode("Quick answer");
-    navigate("chat");
+    if (updateUrl) navigate("chat", id);
     try {
       const [data, research] = await Promise.all([api(`/chats/${id}`), api(`/research-runs?chat_id=${id}`)]);
       if (version === selectionVersion.current) {
@@ -333,6 +360,7 @@ export default function App() {
         targetId = created.id;
         if (version !== selectionVersion.current) return;
         setChatId(targetId);
+        if (workspaceLocation().page === "chat") navigate("chat", targetId);
       }
       const body = { query: question, chat_id: targetId, request_id: requestId, document_ids: findPapers ? null : documentIds, workflow: findPapers ? "discover" : "auto" };
       if (!findPapers && documentIds == null && usePublications && publicationRun?.papers.some((paper) => paper.selected)) {
@@ -416,12 +444,28 @@ export default function App() {
     if (version === selectionVersion.current) {
       paperVersion.current += 1;
       rememberRun(updated);
-      setReviewId(null);
+      closePublication(run.id);
       setPublicationRunId(run.id);
       setUsePublications(true);
       if (updated.papers.some((paper) => paper.selected)) {
         setChatMode("Research");
       }
+    }
+  }
+
+  function openPublication(run, event) {
+    reviewTrigger.current = { id: run.id, element: event.currentTarget };
+    setReviewId(run.id);
+    requestAnimationFrame(() => document.getElementById("publication-results-title")?.focus());
+  }
+
+  function closePublication(id) {
+    setReviewId((current) => current === id ? null : current);
+    const trigger = reviewTrigger.current;
+    if (trigger?.id === id) {
+      requestAnimationFrame(() => {
+        if (trigger.element.isConnected) trigger.element.focus({ preventScroll: true });
+      });
     }
   }
 
@@ -463,6 +507,14 @@ export default function App() {
       paperVersion.current += 1;
       setResearchRuns((current) => updateRun(current, source));
     }
+  }
+
+  async function dismissPaper(run, paper) {
+    const version = selectionVersion.current;
+    const { dismissed_ids } = await api(`/research-runs/${run.id}/papers/${paper.id}/dismissal`, { method: "POST" });
+    if (version !== selectionVersion.current) return;
+    paperVersion.current += 1;
+    setResearchRuns((current) => current.map((item) => item.id === run.id ? { ...item, dismissed_ids } : item));
   }
 
   async function updateThread(id, changes) {
@@ -574,27 +626,37 @@ export default function App() {
 
       <main className="workspace">
         {error && <div className="inline-error" role="alert">{error}</div>}
-        {page === "chat" && <Chat
-          key={chatView}
-          initialPaper={initialPaper}
-          messages={messages} streamingReply={streamingReply} canShare={Boolean(chatId)}
-          loading={sending || loadingChat || Boolean(researchRun && ["queued", "running"].includes(researchRun.status))}
-          onSend={sendQuestion} researchEnabled={researchEnabled} discoveryEnabled={features.discovery_enabled}
-          mode={chatMode} onModeChange={setChatMode}
-          researchRuns={researchRuns} researchStarting={sendingMode === "Research" && !researchRun}
-          researchExecuting={sending} quickAnswerLoading={sendingMode === "Quick answer"}
-          onResumeResearch={resumeResearch} onCancelResearch={cancelResearch}
-          publicationScoped={Boolean(usePublications && publicationRun?.papers.some((paper) => paper.selected))}
-          renderPublication={(run) => run.workflow === "discover" && run.papers.length > 0 &&
-            !["queued", "running"].includes(run.status) && <PublicationPanel key={run.id} run={run}
-              openInitially={reviewId === run.id} onClose={() => setReviewId((current) => current === run.id ? null : current)}
+        {page === "chat" && <div className="discovery-workspace">
+          <Chat
+            key={chatView}
+            initialPaper={initialPaper}
+            messages={messages} streamingReply={streamingReply} canShare={Boolean(chatId)} openingChat={loadingChat}
+            loading={sending || loadingChat || Boolean(researchRun && ["queued", "running"].includes(researchRun.status))}
+            onSend={sendQuestion} researchEnabled={researchEnabled} discoveryEnabled={features.discovery_enabled}
+            mode={chatMode} onModeChange={setChatMode}
+            researchRuns={researchRuns} researchStarting={sendingMode === "Research" && !researchRun}
+            researchExecuting={sending} quickAnswerLoading={sendingMode === "Quick answer"}
+            onResumeResearch={resumeResearch} onCancelResearch={cancelResearch}
+            openPublication={(run) => hasPublicationResults(run) ? (event) => openPublication(run, event) : undefined}
+            openPublicationId={reviewId}
+            publicationScoped={Boolean(usePublications && publicationRun?.papers.some((paper) => paper.selected))}
+            renderPublication={(run) => hasPublicationResults(run) && <PublicationSummary key={run.id} run={run}
+              active={reviewId === run.id} onOpen={(event) => openPublication(run, event)}
+              showTrigger={!Number.isInteger(run.ranked_paper_count) || !run.actions?.some((action) => action.search_activity?.length)}
               usingSelection={usePublications && publicationRunId === run.id} onUseSelection={(checked) => {
                 setPublicationRunId(run.id); setUsePublications(checked);
-              }} onApprove={(ids) => approvePapers(run, ids)} onBookmark={(paper) => setPaperBookmark(run, paper)}
-              onRetry={(id) => retryPaper(run, id)} importsEnabled={features.imports_enabled}
-              importLimit={features.import_limit} researchEnabled={researchEnabled} />}
-          onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
-        />}
+              }} onBookmark={(paper) => setPaperBookmark(run, paper)}
+              onRetry={(id) => retryPaper(run, id)} importsEnabled={features.imports_enabled} />}
+            onMenu={() => setMobileSidebarOpen(true)} onHome={newChat} onHistory={openHistory} onShare={openShare} onOpenLibrary={() => navigate("kb")}
+          />
+          {reviewRun && <PublicationPanel key={reviewRun.id} run={reviewRun} draft={reviewDrafts[reviewRun.id] ?? []}
+            onDraftChange={(ids) => setReviewDrafts((current) => ({ ...current, [reviewRun.id]: ids }))}
+            onClose={() => closePublication(reviewRun.id)}
+            onApprove={(ids) => approvePapers(reviewRun, ids)} onBookmark={(paper) => setPaperBookmark(reviewRun, paper)}
+            onRetry={(id) => retryPaper(reviewRun, id)} onDismiss={(paper) => dismissPaper(reviewRun, paper)}
+            importsEnabled={features.imports_enabled}
+            importLimit={features.import_limit} researchEnabled={researchEnabled} />}
+        </div>}
         {page === "kb" && <KnowledgeBase libraryRevision={libraryRevision} onMenu={() => setMobileSidebarOpen(true)} onBookmark={rememberLibraryBookmark} onUnbookmark={clearBookmark}
           paperUrl={(id) => workspaceUrl("paper", id).href} onViewPaper={(id) => navigate("paper", id)} />}
         {page === "paper" && <LibraryPaperPage key={paperId} paperId={paperId} onBack={() => navigate("kb")}

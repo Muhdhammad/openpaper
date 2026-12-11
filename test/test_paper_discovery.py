@@ -6,7 +6,7 @@ from unittest.mock import patch
 import requests
 
 from src.core.config import CONFIG
-from src.discovery.paper_search import ARXIV_DOI, CROSSREF_WORKS, GRAPH, OPENALEX_WORKS, PaperDiscovery
+from src.discovery.paper_search import ARXIV_DOI, CROSSREF_WORKS, GOOGLE_SCHOLAR, GRAPH, OPENALEX_WORKS, PaperDiscovery
 
 
 def paper(letter, year=2024, arxiv=None):
@@ -24,6 +24,7 @@ class DiscoveryTransportTests(unittest.TestCase):
         self.resolve = self.enterContext(patch.object(self.client.arxiv, "resolve_versions"))
         self.fallback = self.enterContext(patch.object(self.client.arxiv, "search", return_value=[]))
         self.enterContext(patch.object(CONFIG, "TAVILY_API_KEY", "fixture"))
+        self.enterContext(patch.object(CONFIG, "SERPAPI_API_KEY", None))
 
     def test_merges_web_search_and_both_citation_directions(self):
         seed, web = paper("a", arxiv="2401.12345"), paper("b")
@@ -135,3 +136,45 @@ class DiscoveryTransportTests(unittest.TestCase):
         self.assertEqual(openalex_request["params"]["api_key"], "alex-fixture")
         self.assertEqual(crossref_request["params"]["mailto"], "fixture@example.org")
         self.assertEqual(crossref_request["params"]["filter"], "from-pub-date:2024-01-01,until-pub-date:2025-12-31")
+
+    def test_google_scholar_reports_the_query_and_merges_known_papers(self):
+        seed = {**paper("a"), "title": "Language models for software testing"}
+        matches = [
+            {"result_id": "Example-id_1", "title": seed["title"],
+             "publication_info": {"summary": "A Example - Journal of Testing, 2024 - example.org"}},
+            {"result_id": "Example-id_2", "title": "A Scholar-only paper",
+             "publication_info": {"summary": "B Example - 2024 - example.org", "authors": [{"name": "B Example"}]},
+             "inline_links": {"versions": {"cluster_id": "1234567890"}, "cited_by": {"total": 3}}},
+        ]
+        events = []
+        with patch.multiple(CONFIG, TAVILY_API_KEY=None, SERPAPI_API_KEY="private-key"):
+            self.fetch.side_effect = [{"data": [seed]}, {"results": []}, {"message": {"items": []}}, {"organic_results": matches}]
+            result = self.client.search(["LLMs and software testing"], {"start_year": 2024}, directions=[],
+                                        on_activity=lambda rows: events.append(rows[-1].copy()))
+        request = self.fetch.call_args
+        self.assertEqual(request.args, ("GET", GOOGLE_SCHOLAR))
+        self.assertEqual(request.kwargs["params"]["as_ylo"], 2024)
+        self.assertEqual(result.papers[0]["origins"], ["Semantic Scholar", "Google Scholar"])
+        self.assertEqual(result.papers[1]["google_scholar_id"], "Example-id_2")
+        self.assertEqual(result.papers[1]["citations"], 3)
+        scholar_steps = [event for event in events if event["source"] == "Google Scholar"]
+        self.assertEqual([step["status"] for step in scholar_steps], ["running", "complete"])
+        self.assertEqual(scholar_steps[-1]["query"], "LLMs and software testing")
+        self.assertEqual(scholar_steps[-1]["count"], 2)
+        self.assertNotIn("private-key", repr(events))
+
+    def test_google_scholar_rate_limit_does_not_block_other_results(self):
+        response = requests.Response()
+        response.status_code = 429
+        with patch.multiple(CONFIG, TAVILY_API_KEY=None, SERPAPI_API_KEY="fixture"):
+            self.fetch.side_effect = [{"data": [paper("a")]}, {"results": []}, {"message": {"items": []}},
+                                      requests.HTTPError(response=response)]
+            result = self.client.search(["AI agents"], {}, directions=[])
+            self.fetch.reset_mock(side_effect=True)
+            self.fetch.side_effect = [{"data": []}, {"results": []}, {"message": {"items": []}}]
+            refined = self.client.search(["agent planning"], {}, directions=[], include_google_scholar=False)
+        self.assertEqual(len(result.papers), 1)
+        step = next(item for item in result.activity if item["source"] == "Google Scholar")
+        self.assertEqual(step["status"], "failed")
+        self.assertIn("rate limited", step["detail"])
+        self.assertFalse(any(item["source"] == "Google Scholar" for item in refined.activity))

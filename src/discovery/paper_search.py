@@ -5,6 +5,7 @@ from html import unescape
 from itertools import zip_longest
 import re
 from time import monotonic, sleep
+from typing import Callable
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
@@ -12,14 +13,16 @@ from redis.exceptions import RedisError
 from lxml.etree import XMLSyntaxError
 
 from src.core.config import CONFIG
-from src.discovery.arxiv import ArxivClient, ArxivError
+from src.discovery.arxiv import ArxivClient, ArxivError, search_query
 
 GRAPH = "https://api.semanticscholar.org/graph/v1/paper"
 OPENALEX_WORKS = "https://api.openalex.org/works"
 CROSSREF_WORKS = "https://api.crossref.org/works"
+GOOGLE_SCHOLAR = "https://serpapi.com/search.json"
 ARXIV_DOI = "https://doi.org/10.48550/arxiv."
 FIELDS = "paperId,title,abstract,authors,year,externalIds,citationCount,venue"
 SCHOLAR_ID = re.compile(r"[a-f0-9]{40}", re.I)
+GOOGLE_SCHOLAR_ID = re.compile(r"[A-Za-z0-9_-]{8,32}")
 ARXIV_ID = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z][\w.-]*/\d{7})(?:v[1-9]\d*)?", re.I)
 DOI = re.compile(r"10\.\d{4,9}/\S{1,200}", re.I)
 
@@ -28,20 +31,40 @@ DOI = re.compile(r"10\.\d{4,9}/\S{1,200}", re.I)
 class DiscoveryResult:
     papers: list = field(default_factory=list)
     gaps: list = field(default_factory=list)
+    activity: list = field(default_factory=list)
+    on_activity: Callable[[list], None] | None = field(default=None, repr=False)
 
-    def collect(self, label, operation):
+    def report(self, source, status, *, kind="search", query=None, count=None, detail=None):
+        step = {"source": source, "kind": kind, "status": status, "query": query, "count": count, "detail": detail}
+        for index, previous in enumerate(self.activity):
+            if (source, kind) == (previous["source"], previous["kind"]):
+                self.activity[index] = step
+                break
+        else:
+            self.activity.append(step)
+        if self.on_activity is not None:
+            self.on_activity(self.activity)
+
+    def collect(self, label, operation, *, source=None, kind="search", query=None):
         """A source failure leaves other providers' candidates available for review."""
+        if source:
+            self.report(source, "running", kind=kind, query=query)
         try:
             rows = operation()
             if not isinstance(rows, list):
                 raise ValueError("Expected a list of paper records")
-            return rows
         except requests.HTTPError as exc:
             status = getattr(exc.response, "status_code", None)
             reason = {401: "rejected its credentials", 403: "denied access", 429: "was rate limited"}.get(status, "was unavailable")
             self.gaps.append(f"{label} {reason} for this search.")
         except (requests.RequestException, ArxivError, RedisError, XMLSyntaxError, ValueError, KeyError, TypeError):
             self.gaps.append(f"{label} was unavailable for this search.")
+        else:
+            if source:
+                self.report(source, "complete", kind=kind, query=query, count=len(rows))
+            return rows
+        if source:
+            self.report(source, "failed", kind=kind, query=query, detail=self.gaps[-1])
         return []
 
 
@@ -220,10 +243,64 @@ class PaperDiscovery:
                 return []
         return self._graph("/search", params={"query": title, "limit": 5})["data"]
 
+    def _google_scholar_search(self, query, low, high, limit, key):
+        params = {"engine": "google_scholar", "q": query, "num": min(limit, 20), "as_vis": 1, "api_key": key}
+        if low:
+            params["as_ylo"] = low
+        if high:
+            params["as_yhi"] = high
+        data = self._json("GET", GOOGLE_SCHOLAR, params=params)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid Google Scholar response")
+        information = data.get("search_information")
+        if isinstance(information, dict) and information.get("total_results") == 0:
+            return []
+        hits = data.get("organic_results")
+        if not isinstance(hits, list):
+            raise ValueError("Google Scholar did not return paper results")
+        papers = []
+        for hit in hits[:limit]:
+            if not isinstance(hit, dict):
+                continue
+            identifier, title = hit.get("result_id"), hit.get("title")
+            if not isinstance(title, str) or not title.strip() or not isinstance(identifier, str) or not GOOGLE_SCHOLAR_ID.fullmatch(identifier):
+                continue
+            publication = hit.get("publication_info")
+            publication = publication if isinstance(publication, dict) else {}
+            summary = publication.get("summary") or ""
+            year_match = re.search(r"\b(?:19|20)\d{2}\b", str(summary).partition(" - ")[2])
+            year = int(year_match[0]) if year_match else None
+            if not within_years(year, low, high):
+                continue
+            ids = {}
+            for url in [hit.get("link"), *(item.get("link") for item in (hit.get("resources") or []) if isinstance(item, dict))]:
+                if isinstance(url, str):
+                    try:
+                        linked_id, base = _web_ids(url)
+                    except ValueError:
+                        continue
+                    if base:
+                        ids.setdefault("ArXiv", base)
+                    if linked_id and linked_id.startswith("DOI:"):
+                        ids.setdefault("DOI", linked_id[4:])
+            links = hit.get("inline_links")
+            links = links if isinstance(links, dict) else {}
+            versions, citations = links.get("versions"), links.get("cited_by")
+            cluster = str(versions.get("cluster_id") or "") if isinstance(versions, dict) else ""
+            papers.append({"title": unescape(title.strip()), "year": year, "externalIds": ids,
+                "google_scholar_id": identifier, "google_scholar_cluster": cluster if re.fullmatch(r"\d{1,24}", cluster) else None,
+                "authors": [{"name": author["name"]} for author in (publication.get("authors") or [])
+                            if isinstance(author, dict) and isinstance(author.get("name"), str)],
+                "citationCount": citations.get("total") if isinstance(citations, dict) else None, "source": "Google Scholar"})
+        return papers
+
     def _web_candidates(self, keywords, result):
         web_arxiv, web_ids, titles = [], [], []
         if CONFIG.TAVILY_API_KEY:
-            hits = result.collect("Tavily", lambda: self._tavily("Research papers: " + "; ".join(keywords)))
+            query = ("Research papers: " + "; ".join(keywords))[:400]
+            result.report("Tavily", "running", query=query)
+            gap_count = len(result.gaps)
+            hits = result.collect("Tavily", lambda: self._tavily(query))
             for hit in hits:
                 if not isinstance(hit, dict):
                     continue
@@ -251,6 +328,13 @@ class PaperDiscovery:
         if titles:
             match = result.collect("Web title lookup", lambda: self._graph("/search/match", params={"query": titles[0]})["data"])
             web_papers.extend(match[:1])
+        if CONFIG.TAVILY_API_KEY:
+            found = {p.get("paperId") or p.get("title") for p in web_papers if isinstance(p, dict)} - {None}
+            represented = {_arxiv_base((p.get("externalIds") or {}).get("ArXiv")) for p in web_papers if isinstance(p, dict)}
+            count = len(found) + len(set(web_arxiv) - represented - {None})
+            detail = result.gaps[gap_count] if len(result.gaps) > gap_count else None
+            result.report("Tavily", "failed" if detail and not count else "complete", query=query,
+                          count=count if count or not detail else None, detail=detail)
         return web_papers, web_arxiv
 
     def _citation_groups(self, seed_pool, seed_title, directions, limit, result):
@@ -280,14 +364,25 @@ class PaperDiscovery:
                 sid = sid.lower() if isinstance(sid, str) and SCHOLAR_ID.fullmatch(sid) else None
                 external_ids = paper.get("externalIds") or {}
                 doi = paper_doi(external_ids.get("DOI"))
-                base = _arxiv_base(external_ids.get("ArXiv"))
+                base = _arxiv_base(external_ids.get("ArXiv") or (doi or "").removeprefix("10.48550/arxiv."))
                 openalex_id = paper.get("openalex_id")
+                google_id = paper.get("google_scholar_id")
                 keys = [(kind, value.lower()) for kind, value in (
                     ("scholar", sid), ("doi", doi), ("arxiv", base), ("openalex", openalex_id),
                 ) if value]
+                if google_id:
+                    keys.append(("google_scholar", google_id))
                 if not keys or not within_years(year, low, high):
                     continue
                 matches = sorted({by_key[key] for key in keys if key in by_key})
+                if not matches and type(year) is int:
+                    title = " ".join(paper["title"].casefold().split())
+                    title_matches = [i for i, saved in enumerate(merged) if saved and len(title) >= 16
+                                     and (google_id or saved.get("google_scholar_id")) and saved.get("year") == year
+                                     and not (doi and saved.get("doi") and doi != saved["doi"])
+                                     and not (base and saved.get("arxiv_base") and base != saved["arxiv_base"])
+                                     and " ".join(saved["title"].casefold().split()) == title]
+                    matches = title_matches if len(title_matches) == 1 else []
                 if not matches:
                     matches = [len(merged)]
                     merged.append({"title": paper["title"][:1000], "origins": []})
@@ -304,6 +399,7 @@ class PaperDiscovery:
                 by_key.update(dict.fromkeys(keys, index))
                 for key, value in {
                     "scholar_id": sid, "openalex_id": openalex_id, "doi": doi, "arxiv_base": base,
+                    "google_scholar_id": google_id, "google_scholar_cluster": paper.get("google_scholar_cluster"),
                     "year": year, "venue": (paper.get("venue") or "").strip()[:500],
                     "abstract": (paper.get("abstract") or "")[:8000],
                     "authors": [a["name"][:200] for a in (paper.get("authors") or [])[:100] if a.get("name")],
@@ -320,7 +416,8 @@ class PaperDiscovery:
 
     def _attach_versions(self, papers, web_arxiv, low, high, result):
         bases = list(dict.fromkeys([*web_arxiv, *(p["arxiv_base"] for p in papers if p.get("arxiv_base"))]))
-        versions = result.collect("arXiv version lookup", lambda: self.arxiv.resolve_versions(bases)) if bases else []
+        versions = result.collect("arXiv version lookup", lambda: self.arxiv.resolve_versions(bases),
+                                  source="arXiv", kind="versions", query=", ".join(bases)) if bases else []
         verified = {_arxiv_base(p["arxiv_id"]): p for p in versions}
         represented = set()
         for paper in papers:
@@ -372,22 +469,39 @@ class PaperDiscovery:
                 for paper in pending.pop(base, []):
                     paper.update(citations=count, citation_source="OpenAlex")
 
-    def search(self, keywords, filters, *, directions=("citations", "references"), seed_title=None):
-        result = DiscoveryResult()
+    def search(self, keywords, filters, *, directions=("citations", "references"), seed_title=None,
+               on_activity=None, include_google_scholar=True):
+        result = DiscoveryResult(on_activity=on_activity)
         limit = CONFIG.ARXIV_SEARCH_LIMIT
         low, high = filters.get("start_year"), filters.get("end_year")
         params = {"query": keywords[0], "limit": limit}
         if low or high:
             params["year"] = f"{low or ''}-{high or ''}"
-        seeds = result.collect("Semantic Scholar search", lambda: self._graph("/search", params=params)["data"])
+        seeds = result.collect("Semantic Scholar search", lambda: self._graph("/search", params=params)["data"],
+                               source="Semantic Scholar", query=params["query"])
         web_papers, web_arxiv = self._web_candidates(keywords, result)
-        openalex = result.collect("OpenAlex search", lambda: self._openalex_search(keywords[0], low, high, limit))
-        crossref = result.collect("Crossref search", lambda: self._crossref_search(keywords[0], low, high, limit))
+        openalex = result.collect("OpenAlex search", lambda: self._openalex_search(keywords[0], low, high, limit),
+                                  source="OpenAlex", query=keywords[0])
+        crossref = result.collect("Crossref search", lambda: self._crossref_search(keywords[0], low, high, limit),
+                                  source="Crossref", query=keywords[0])
         groups = [("Semantic Scholar", seeds), ("OpenAlex", openalex), ("Crossref", crossref), ("Tavily", web_papers)]
+        google_key = (CONFIG.SERPAPI_API_KEY or "").strip()
+        if include_google_scholar and google_key:
+            google = result.collect("Google Scholar search", lambda: self._google_scholar_search(keywords[0], low, high, limit, google_key),
+                                     source="Google Scholar", query=keywords[0])
+            groups.append(("Google Scholar", google))
         groups.extend(self._citation_groups([*seeds, *web_papers], seed_title, directions, limit, result))
         self._attach_versions(self._merge(groups, low, high, limit), web_arxiv, low, high, result)
         if not any(paper.get("arxiv_id") for paper in result.papers):
-            preprints = result.collect("arXiv search", lambda: self.arxiv.search(keywords, filters))
+            try:
+                query = search_query(keywords, filters)
+            except ValueError:
+                detail = "arXiv search could not use the generated search phrases."
+                result.gaps.append(detail)
+                result.report("arXiv", "failed", detail=detail)
+                query = None
+            preprints = result.collect("arXiv search", lambda: self.arxiv.search(keywords, filters),
+                                       source="arXiv", query=query) if query else []
             by_doi = {p["doi"]: p for p in result.papers if p.get("doi")}
             for preprint in preprints:
                 base = _arxiv_base(preprint.get("arxiv_id"))

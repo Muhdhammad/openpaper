@@ -341,6 +341,24 @@ def create_app(*, factory=None, services=None, publisher=None, research=None) ->
                 logger.warning("Bookmark import %s left in the acquisition outbox", import_id)
         return {"id": bookmark_id, "import_id": import_id}
 
+    @application.post("/research-runs/{run_id}/papers/{paper_id}/dismissal")
+    def dismiss_discovery_paper(run_id: UUID, paper_id: UUID, identity: Identity, db: Db):
+        """Hide a candidate from this owner's results without changing its approval or bookmark."""
+        run = owned_run(db, identity.user_id, str(run_id), lock=True)
+        candidate_id = str(paper_id)
+        candidate = db.scalar(select(PublicationCandidate.id).where(
+            PublicationCandidate.id == candidate_id, PublicationCandidate.run_id == run.id,
+            PublicationCandidate.relevant.is_(True)))
+        order = run.flow_state.get("candidate_order")
+        if run.workflow != "discover" or candidate is None or (order is not None and candidate_id not in order):
+            raise HTTPException(404, "Discovery paper not found")
+        if run.status in {"queued", "running"}:
+            raise HTTPException(409, "Wait for the paper search to finish")
+        dismissed = list(dict.fromkeys([*run.flow_state.get("dismissed_candidate_ids", []), candidate_id]))
+        run.flow_state = {**run.flow_state, "dismissed_candidate_ids": dismissed}
+        db.commit()
+        return {"dismissed_ids": dismissed}
+
     @application.delete("/paper-library/bookmarks/{bookmark_id}")
     def remove_bookmark(bookmark_id: UUID, identity: Identity, db: Db):
         db.execute(delete(PaperBookmark).where(

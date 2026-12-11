@@ -91,6 +91,9 @@ class PublicationFlowTests(unittest.TestCase):
         run = self.discovery()
         self.assertEqual(run["status"], "awaiting_selection")
         self.assertEqual(len(run["papers"]), 2)
+        self.assertEqual(run["ranked_paper_count"], 2)
+        library_step = run["actions"][0]["search_activity"][0]
+        self.assertEqual((library_step["source"], library_step["status"], library_step["count"]), ("Library", "complete", 0))
         self.assertEqual(run["filters"], {"start_year": 2020, "end_year": 2026, "date_basis": "publication_year"})
         self.source.download.assert_not_called()
         self.import_publisher.assert_not_called()
@@ -108,12 +111,16 @@ class PublicationFlowTests(unittest.TestCase):
         ], 0)
         self.source.search.return_value = [metadata(), {
             "doi": "10.1234/external", "title": "External research", "year": 2024, "origins": ["Crossref"],
+        }, {
+            "google_scholar_id": "Example-id_1", "google_scholar_cluster": "1234567890",
+            "title": "Google Scholar result", "year": 2024, "origins": ["Google Scholar"],
         }]
         run = self.discovery()
-        library, external = run["papers"]
+        library, external, google = run["papers"]
         self.assertTrue(library["from_library"])
         self.assertEqual((library["document_id"], library["origins"], library["importable"]), (own.id, ["Library"], False))
         self.assertEqual(external["abstract_url"], "https://doi.org/10.1234/external")
+        self.assertEqual(google["abstract_url"], "https://scholar.google.com/scholar?cluster=1234567890")
         self.assertEqual(self.rag.retriever.search.call_args.kwargs["document_ids"], [own.index_document_id])
         self.import_publisher.assert_not_called()
         self.assertEqual(self.client.get(f"/paper-library/{own.id}", headers=self.headers()).status_code, 200)
@@ -149,6 +156,25 @@ class PublicationFlowTests(unittest.TestCase):
         self.assertEqual(self.approve(run, [str(uuid4())]).status_code, 404)
         self.assertEqual(self.client.post(f"/research-runs/{run['id']}/approve", headers=self.headers(), json={"selected_ids": [], "url": "http://127.0.0.1/secret"}).status_code, 422)
         self.source.download.assert_not_called()
+
+    def test_dismissal_is_owned_and_keeps_saved_and_approved_paper(self):
+        run = self.discovery()
+        paper = run["papers"][0]
+        base = f"/research-runs/{run['id']}/papers/{paper['id']}"
+        headers = self.headers()
+        bookmark = self.client.put(f"{base}/bookmark", headers=headers)
+        self.assertEqual(bookmark.status_code, 200)
+        self.assertEqual(self.approve(run, [paper["id"]]).status_code, 200)
+        self.assertEqual(self.client.post(f"{base}/dismissal", headers=self.headers("user_bob")).status_code, 404)
+        for _ in range(2):
+            response = self.client.post(f"{base}/dismissal", headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["dismissed_ids"], [paper["id"]])
+        current = self.client.get(f"/research-runs/{run['id']}", headers=headers).json()
+        self.assertEqual(current["dismissed_ids"], [paper["id"]])
+        self.assertEqual(current["selection_ids"], [paper["id"]])
+        saved = self.client.get("/paper-library", headers=headers).json()["saved"]
+        self.assertIn(bookmark.json()["id"], [item["bookmark_id"] for item in saved])
 
     def test_scholar_only_card_is_visible_and_cannot_be_imported(self):
         self.source.search.return_value.append({"scholar_id": "a" * 40, "title": "Methods review",

@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from src.core.config import CONFIG
 from src.core.models import IngestionJob, Paper, PaperBookmark, PublicationCandidate, PublicationImport, ResearchRun, User, utc_now
 from src.discovery.arxiv import paper_urls
-from src.discovery.paper_search import _arxiv_base, paper_doi, within_years
+from src.discovery.paper_search import GOOGLE_SCHOLAR_ID, _arxiv_base, paper_doi, within_years
 from src.processing.extraction import extraction_profile, ingestion_profile
 from src.retrieval.retriever import RetrievalError
 from src.workers.jobs import aware, paper_payload
@@ -43,6 +43,7 @@ def _candidate_metadata(candidate):
     details = candidate.discovery_metadata or {}
     doi = paper_doi(details.get("doi"))
     openalex_id = details.get("openalex_id") or ""
+    google_cluster = details.get("google_scholar_cluster") or ""
     if candidate.arxiv_id:
         links = paper_urls(candidate.arxiv_id)
     elif candidate.scholar_id:
@@ -51,6 +52,9 @@ def _candidate_metadata(candidate):
         links = {"abstract_url": f"https://doi.org/{quote(doi, safe='/')}", "pdf_url": None}
     elif re.fullmatch(r"W\d+", openalex_id):
         links = {"abstract_url": f"https://openalex.org/{openalex_id}", "pdf_url": None}
+    elif GOOGLE_SCHOLAR_ID.fullmatch(details.get("google_scholar_id") or ""):
+        query = f"cluster={google_cluster}" if re.fullmatch(r"\d{1,24}", google_cluster) else f"q={quote(candidate.title, safe='')}"
+        links = {"abstract_url": f"https://scholar.google.com/scholar?{query}", "pdf_url": None}
     else:
         links = {"abstract_url": None, "pdf_url": None}
     return {"arxiv_id": candidate.arxiv_id, "title": candidate.title,
@@ -72,6 +76,8 @@ def _bookmark_key(candidate):
         return f"scholar:{candidate.scholar_id}"
     if details.get("doi"):
         return f"doi:{details['doi']}"
+    if not details.get("openalex_id") and details.get("google_scholar_id"):
+        return f"google_scholar:{details['google_scholar_id']}"
     return f"openalex:{details.get('openalex_id') or candidate.id}"
 
 
@@ -125,7 +131,7 @@ def store_candidates(db, run_id, papers):
         scoped = select(PublicationCandidate).where(PublicationCandidate.run_id == run_id)
         record = db.scalar(scoped.where(PublicationCandidate.arxiv_id == arxiv_id)) if arxiv_id else None
         scholar = db.scalar(scoped.where(PublicationCandidate.scholar_id == scholar_id)) if scholar_id else None
-        for field in ("library_document_id", "doi", "openalex_id"):
+        for field in ("library_document_id", "doi", "openalex_id", "google_scholar_id"):
             if record is None and item.get(field):
                 record = db.scalar(scoped.where(PublicationCandidate.discovery_metadata[field].as_string() == item[field])
                                    .order_by(PublicationCandidate.id).limit(1))
@@ -157,7 +163,7 @@ def store_candidates(db, run_id, papers):
             details["year"] = item["year"]
         if item.get("venue"):
             details["venue"] = item["venue"]
-        for field in ("doi", "openalex_id", "library_document_id"):
+        for field in ("doi", "openalex_id", "library_document_id", "google_scholar_id", "google_scholar_cluster"):
             if item.get(field):
                 details[field] = item[field]
         if item.get("library_document_id"):

@@ -23,7 +23,7 @@ from src.core.database import advisory_lock
 from src.providers.llm import agent_configured, controller as configured_controller, provider_error_message
 from src.workers.jobs import aware
 from src.core.models import Chat, Message, Paper, PublicationCandidate, ResearchRun, ResearchToolCall, new_id, utc_now
-from src.discovery.arxiv import ArxivClient, year_filters
+from src.discovery.arxiv import ArxivClient, search_query, year_filters
 from src.discovery.paper_search import PaperDiscovery, DiscoveryResult
 from src.discovery.publications import approved_scope, approve_candidates, candidate_payloads, library_discovery, store_candidates, disclose_scope
 from src.workers.acquisition import publish_import
@@ -56,9 +56,12 @@ def run_payload(db, run: ResearchRun):
             "result": run.result if run.status == "complete" else None,
             "papers": candidate_payloads(db, run.owner_id, papers), "filters": run.flow_state.get("filters"),
             "selection_ids": run.flow_state.get("approved_ids", []),
+            "dismissed_ids": run.flow_state.get("dismissed_candidate_ids", []),
             "publication_run_id": run.id if run.workflow == "discover" else run.flow_state.get("publication_run_id"),
             "scope": run.flow_state.get("scope_report", {}), "discovery_gaps": run.flow_state.get("discovery_gaps", []),
-            "actions": [{"id": a.call_id, "name": a.name, "status": a.status, "elapsed_ms": a.elapsed_ms} for a in actions]}
+            "ranked_paper_count": len(order) if order is not None else None,
+            "actions": [{"id": a.call_id, "name": a.name, "status": a.status, "elapsed_ms": a.elapsed_ms,
+                         "search_activity": (a.output or {}).get("search_activity", [])} for a in actions]}
 
 
 class ResearchService(PublicationWorkflow):
@@ -240,7 +243,7 @@ class ResearchService(PublicationWorkflow):
             if previous:
                 if previous.name != call["name"] or previous.arguments != call["arguments"]:
                     raise StopResearch("A tool call ID was reused with different arguments", "failed")
-                if previous.output is not None:
+                if previous.status != "running" and previous.output is not None:
                     return previous.output
                 # An interrupted, uncommitted provider call may already have
                 # incurred a charge. Do not automatically issue it a second time.
@@ -257,6 +260,14 @@ class ResearchService(PublicationWorkflow):
             db.flush()
             record_id = record.id
         started = perf_counter()
+
+        def publish_search_activity(steps):
+            # Polls can read provider progress while the tool is running. Only the
+            # final status makes the recorded output eligible for graph replay.
+            with self.factory.begin() as db:
+                record = db.get(ResearchToolCall, record_id)
+                record.output = {"search_activity": steps}
+
         try:
             registry = TOOLS
             if run.workflow == "discover":
@@ -270,23 +281,40 @@ class ResearchService(PublicationWorkflow):
                         raise StopResearch("arXiv discovery is disabled", "failed")
                     multi = call["name"] == "search_papers"
                     transport = self.source or (PaperDiscovery() if multi else ArxivClient())
+                    filters = run.flow_state["filters"]
                     try:
                         options = {"directions": arguments.directions, "seed_title": arguments.seed_title} if multi else {}
-                        response = transport.search(arguments.keywords, run.flow_state["filters"], **options)
-                        found = response if isinstance(response, DiscoveryResult) else DiscoveryResult(papers=response)
+                        if isinstance(transport, PaperDiscovery):
+                            options.update(on_activity=publish_search_activity, include_google_scholar=call["id"] != "discovery-refinement")
+                        if multi:
+                            response = transport.search(arguments.keywords, filters, **options)
+                            found = response if isinstance(response, DiscoveryResult) else DiscoveryResult(papers=response)
+                        else:
+                            found = DiscoveryResult(on_activity=publish_search_activity)
+                            query = search_query(arguments.keywords, filters)
+                            found.report("arXiv", "running", query=query)
+                            found.papers = transport.search(arguments.keywords, filters)
+                            found.report("arXiv", "complete", query=query, count=len(found.papers))
                     finally:
                         if self.source is None:
                             transport.close()
+                    library_query = "\n".join(arguments.keywords)
+                    if multi:
+                        found.report("Library", "running", query=library_query)
                     with self.factory.begin() as db:
                         candidates = library_discovery(
-                            db, owner_id, arguments.keywords, run.flow_state["filters"], found.papers,
+                            db, owner_id, arguments.keywords, filters, found.papers,
                             getattr(self.rag, "retriever", None),
                         ) if multi else found.papers
                         rows = store_candidates(db, run.id, candidates)
                         output = {"papers": [{"id": c.id, "arxiv_id": c.arxiv_id, "title": c.title, "abstract": c.abstract[:1600],
                             "first_submitted": c.published.isoformat() if c.published else None,
                             **{key: value for key, value in (c.discovery_metadata or {}).items() if key != "library_document_id"}} for c in rows],
-                            "filters": run.flow_state["filters"], "source_gaps": found.gaps}
+                            "filters": filters, "source_gaps": found.gaps}
+                    if multi:
+                        found.report("Library", "complete", query=library_query,
+                                     count=sum(bool(paper.get("library_document_id")) for paper in candidates))
+                    output["search_activity"] = found.activity
                 elif call["name"] == "inspect_library":
                     matches = sorted((p for p in papers if arguments.title_contains.casefold() in p.file_name.casefold()), key=lambda p: p.created_at, reverse=True)
                     output = {"papers": [{"id": p.id, "file_name": p.file_name, "chunks": p.expected_chunks, "uploaded_at": p.created_at.isoformat()} for p in matches[:arguments.limit]],
@@ -311,6 +339,8 @@ class ResearchService(PublicationWorkflow):
             logger.warning("Research tool failed run=%s tool=%s error_type=%s", run.id, call["name"], type(exc).__name__)
         with self.factory.begin() as db:
             record = db.get(ResearchToolCall, record_id)
+            if record.output and "search_activity" in record.output:
+                output.setdefault("search_activity", record.output["search_activity"])
             record.output = output
             record.status = "failed" if "error" in output else "complete"
             record.elapsed_ms = int((perf_counter() - started) * 1000)

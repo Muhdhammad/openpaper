@@ -24,7 +24,7 @@ const promptSuggestions = [
   { label: "Discover related papers", prompt: "Find papers related to ", discovery: true },
 ];
 
-export default function Chat({ messages, streamingReply, canShare, loading, onSend, initialPaper, researchEnabled, discoveryEnabled, mode, onModeChange, researchRuns = [], researchStarting, researchExecuting, quickAnswerLoading, onResumeResearch, onCancelResearch, renderPublication, publicationScoped, onMenu, onHome, onHistory, onShare, onOpenLibrary }) {
+export default function Chat({ messages, streamingReply, canShare, openingChat, loading, onSend, initialPaper, researchEnabled, discoveryEnabled, mode, onModeChange, researchRuns = [], researchStarting, researchExecuting, quickAnswerLoading, onResumeResearch, onCancelResearch, renderPublication, openPublication, openPublicationId, publicationScoped, onMenu, onHome, onHistory, onShare, onOpenLibrary }) {
   const api = useApi();
   const [input, setInput] = useState("");
   const [selectedPapers, setSelectedPapers] = useState(() => initialPaper ? [{ id: initialPaper.id, title: initialPaper.file_name }] : []);
@@ -133,8 +133,11 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
 
   return (
     <div className={`chat-page ${messages.length ? "has-messages" : ""}`}>
-      <WorkspaceHeader canShare={canShare} onMenu={onMenu} onHome={onHome} onHistory={onHistory} onShare={onShare} />
-      {messages.length === 0 && !orphanedRuns.length ? (
+      <WorkspaceHeader canShare={canShare} showMcp={!canShare && !openingChat && !messages.length}
+        onMenu={onMenu} onHome={onHome} onHistory={onHistory} onShare={onShare} />
+      {openingChat ? (
+        <section className="conversation-layout"><p className="conversation conversation-loading" role="status">Loading chat…</p></section>
+      ) : messages.length === 0 && !orphanedRuns.length ? (
         <section className="chat-empty-state">
           <div className="empty-content">
             <div className="chat-mascot"><OpenPaperMark size={64} /></div>
@@ -165,11 +168,16 @@ export default function Chat({ messages, streamingReply, canShare, loading, onSe
                 const run = message.role === "user" && runsByRequest.get(message.request_id);
                 return <Fragment key={message.request_id ? `${message.role}-${message.request_id}` : message.id ?? index}>
                   <ChatMessage message={message} />
-                  {run && <ResearchActivity key={run.id} run={run} {...activityProps} />}
+                  {run && <ResearchActivity key={run.id} run={run} {...activityProps}
+                    onOpenPapers={openPublication(run)} resultsOpen={openPublicationId === run.id} />}
                   {run && renderPublication(run)}
                 </Fragment>;
               })}
-              {orphanedRuns.map((run) => <ResearchActivity key={run.id} run={run} {...activityProps} />)}
+              {orphanedRuns.map((run) => <Fragment key={run.id}>
+                <ResearchActivity run={run} {...activityProps}
+                  onOpenPapers={openPublication(run)} resultsOpen={openPublicationId === run.id} />
+                {renderPublication(run)}
+              </Fragment>)}
               {researchStarting && <ResearchActivity {...activityProps} />}
               {liveReply && <ChatMessage message={liveReply} streaming />}
               {quickAnswerLoading && !liveReply && <div className="message assistant" role="status"><span className="chat-sr-only">Preparing answer</span><div className="ai-thinking-lines" aria-hidden="true"><span /><span /><span /></div></div>}
@@ -263,7 +271,7 @@ function ChatMessage({ message, streaming = false }) {
   );
 }
 
-function WorkspaceHeader({ canShare, onMenu, onHome, onHistory, onShare }) {
+function ConnectMcp() {
   const mcpNotice = useRef(null);
   const [showMcpStatus, setShowMcpStatus] = useState(false);
 
@@ -281,15 +289,21 @@ function WorkspaceHeader({ canShare, onMenu, onHome, onHistory, onShare }) {
   }, [showMcpStatus]);
 
   return (
+    <div className="chat-mcp" ref={mcpNotice}>
+      <button className="chat-mcp-trigger" type="button" aria-controls="chat-mcp-status" aria-expanded={showMcpStatus} onClick={() => setShowMcpStatus((visible) => !visible)}>Connect MCP</button>
+      <p className="chat-mcp-status" id="chat-mcp-status" role="status">{showMcpStatus ? "On the Way" : ""}</p>
+    </div>
+  );
+}
+
+function WorkspaceHeader({ canShare, showMcp, onMenu, onHome, onHistory, onShare }) {
+  return (
     <header className="workspace-header chat-header">
       <div className="chat-header-start">
         <button className="mobile-menu-button" type="button" onClick={onMenu} aria-label="Open navigation"><Icon name="menu" /></button>
         <button className="chat-mobile-brand" type="button" onClick={onHome} aria-label="OpenPaper home"><OpenPaperMark size={21} />OpenPaper</button>
       </div>
-      <div className="chat-mcp" ref={mcpNotice}>
-        <button className="chat-mcp-trigger" type="button" aria-controls="chat-mcp-status" aria-expanded={showMcpStatus} onClick={() => setShowMcpStatus((visible) => !visible)}>Connect MCP</button>
-        <p className="chat-mcp-status" id="chat-mcp-status" role="status">{showMcpStatus ? "On the Way" : ""}</p>
-      </div>
+      {showMcp && <ConnectMcp />}
       <div className="chat-header-actions">
         <button className="chat-history-trigger" type="button" onClick={onHistory} aria-label="History" aria-haspopup="dialog"><Icon name="history" size={22} /><span>History</span></button>
         {canShare && <button className="chat-share-trigger" type="button" aria-label="Share chat" title="Share chat" aria-haspopup="dialog" onClick={onShare}><Icon name="share" size={18} /></button>}

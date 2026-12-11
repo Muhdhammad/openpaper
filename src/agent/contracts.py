@@ -72,6 +72,6 @@ class SearchPapers(BaseModel):
 
 
 PAPER_TOOLS = {"search_papers": (SearchPapers,
-    "Discover papers via Semantic Scholar and Tavily. Use the first phrase as the main academic search query. "
+    "Search the user's ready Library and available scholarly providers. Use the first phrase as the main academic search query. "
     "Follow citations for later work and references for earlier work. Supply seed_title for a named work "
     "whose citations or references the user requests. Use both directions for a general literature search.")}
